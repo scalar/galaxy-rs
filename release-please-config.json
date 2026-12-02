@@ -3,7 +3,9 @@
     ".": {
       "release-type": "rust",
       "extra-files": [
-        "README.md"
+        "README.md",
+        "SKILL.md",
+        ".claude/skills/scalar-galaxy-rust-sdk/SKILL.md"
       ]
     }
   },

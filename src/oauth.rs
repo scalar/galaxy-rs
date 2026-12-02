@@ -14,6 +14,13 @@
 //! up, see the token the winner stored, and return it without touching the
 //! network.
 //!
+//! Rejection: a token can stop working before its `expires_in` says (revoked,
+//! rotated, or issued with no expiry at all), so the client hands a token the
+//! API answered with 401 back to [`TokenProvider::invalidate`] and retries that
+//! request once with a freshly fetched one. The invalidation is conditional on
+//! the cache still holding the rejected token, so concurrent requests that were
+//! all refused the same token clear it once and share a single replacement.
+//!
 //! Nothing here panics: every mutex acquisition recovers from poisoning
 //! instead of unwrapping, so a panic in an unrelated task can never take the
 //! whole client down.
@@ -47,8 +54,9 @@ const DEFAULT_TOKEN_TIMEOUT: Duration = Duration::from_secs(60);
 struct CachedToken {
     access_token: String,
     /// `None` when the token endpoint returned no `expires_in`, which per RFC
-    /// 6749 §5.1 leaves the lifetime unspecified — the token is then cached for
-    /// the life of the process and only replaced if the server rejects it.
+    /// 6749 §5.1 leaves the lifetime unspecified — the token is then cached
+    /// until an API request it authenticated is answered with 401, which drops
+    /// it through [`TokenProvider::invalidate`].
     expires_at: Option<Instant>,
 }
 
@@ -179,6 +187,21 @@ impl TokenProvider {
         token.is_fresh().then(|| token.access_token.clone())
     }
 
+    /// Drops the cached token, but only while it is still `rejected` — the one
+    /// the API just answered with 401.
+    ///
+    /// The condition is what keeps concurrent callers from undoing each other:
+    /// requests that were refused the same token each call this, and only the
+    /// first finds it still cached. A later one sees the replacement another
+    /// request already fetched and leaves it alone, so it reuses that token
+    /// through [`access_token`](Self::access_token) instead of fetching another.
+    pub(crate) fn invalidate(&self, rejected: &str) {
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.as_ref().is_some_and(|token| token.access_token == rejected) {
+            *cache = None;
+        }
+    }
+
     /// Replaces the cached token.
     fn store(&self, token: CachedToken) {
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
@@ -238,19 +261,16 @@ impl TokenProvider {
         // A token response is small by construction, so it always gets a
         // deadline — the caller's if they set one, otherwise the token default.
         let deadline = deadline.or(Some(DEFAULT_TOKEN_TIMEOUT));
-        // A token request is a POST, so the retry loop will only replay it
-        // for statuses the server could not have processed (408/429/503), for
-        // failed connections, and for an error the server marks
-        // `x-should-retry: true` — the server vouching for the replay. The
-        // token endpoint may belong to a separate identity provider, so the
-        // exchange carries none of the SDK's `X-Scalar-*` headers.
+        // The token request retries like any other request (see
+        // `should_retry_status`). The token endpoint may belong to a separate
+        // identity provider, so the exchange carries none of the SDK's
+        // `X-Scalar-*` headers.
         let response = crate::http::send_attempts(
             transport,
             sleep,
             request,
             max_retries,
             deadline,
-            false,
             crate::platform::AttemptHeaders::default(),
         )
         .await?;
@@ -629,6 +649,64 @@ mod tests {
             matches!(error, Error::Transport(_)),
             "expected a transport timeout, got {error:?}"
         );
+    }
+
+    /// A token the API rejected is dropped even when it carried no expiry, so
+    /// the next caller fetches its replacement.
+    #[tokio::test]
+    async fn invalidating_the_rejected_token_fetches_a_new_one() {
+        let transport = ScriptedTransport::new(vec![
+            (200, r#"{"access_token":"rejected"}"#),
+            (200, r#"{"access_token":"replacement"}"#),
+        ]);
+        let provider = provider();
+        assert_eq!(token(&provider, &transport).await.expect("first token"), "rejected");
+        provider.invalidate("rejected");
+        assert_eq!(token(&provider, &transport).await.expect("new token"), "replacement");
+        assert_eq!(transport.calls(), 2);
+    }
+
+    /// Invalidating a token that is no longer cached keeps the one that
+    /// replaced it: a request still holding the old token must not throw away
+    /// the fresh token another request just fetched.
+    #[tokio::test]
+    async fn invalidating_a_stale_token_keeps_its_replacement() {
+        let transport = ScriptedTransport::new(vec![
+            (200, r#"{"access_token":"old","expires_in":3600}"#),
+            (200, r#"{"access_token":"new","expires_in":3600}"#),
+        ]);
+        let provider = provider();
+        assert_eq!(token(&provider, &transport).await.expect("first token"), "old");
+        provider.invalidate("old");
+        assert_eq!(token(&provider, &transport).await.expect("new token"), "new");
+        provider.invalidate("old");
+        assert_eq!(token(&provider, &transport).await.expect("kept token"), "new");
+        assert_eq!(
+            transport.calls(),
+            2,
+            "a stale invalidation must not force another fetch"
+        );
+    }
+
+    /// Concurrent callers that were all refused the same token share one
+    /// replacement: each invalidates, and the single-flight fetch runs once.
+    #[tokio::test]
+    async fn concurrent_rejections_share_one_replacement() {
+        let transport = ScriptedTransport::new(vec![
+            (200, r#"{"access_token":"rejected","expires_in":3600}"#),
+            (200, r#"{"access_token":"replacement","expires_in":3600}"#),
+        ]);
+        let provider = provider();
+        assert_eq!(token(&provider, &transport).await.expect("first token"), "rejected");
+        let refresh = || async {
+            provider.invalidate("rejected");
+            token(&provider, &transport).await
+        };
+        let (a, b, c) = futures_util::future::join3(refresh(), refresh(), refresh()).await;
+        assert_eq!(a.expect("token a"), "replacement");
+        assert_eq!(b.expect("token b"), "replacement");
+        assert_eq!(c.expect("token c"), "replacement");
+        assert_eq!(transport.calls(), 2, "concurrent rejections must fetch one replacement");
     }
 
     /// A poisoned cache mutex is recovered from, never unwrapped.

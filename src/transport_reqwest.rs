@@ -183,9 +183,8 @@ fn into_response(mut response: reqwest::Response) -> http::Response<SdkBody> {
 /// Classifies a [`reqwest::Error`] into a [`TransportError`].
 ///
 /// This mapping is **load-bearing for retry semantics**: the runtime retries
-/// `Connect` failures for any method (the request never reached the server)
-/// and `Timeout` failures only for idempotent requests. A transport that
-/// lumped everything into `Other` would lose connect-retry, which is why BYO
+/// `Connect` and `Timeout` failures for any method. A transport that lumped
+/// everything into `Other` would lose those retries, which is why BYO
 /// transports are documented with this same table:
 ///
 /// | `reqwest::Error` predicate  | [`TransportErrorKind`] |
