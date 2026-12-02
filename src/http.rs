@@ -17,6 +17,7 @@ use http::HeaderMap;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::client::Response;
 use crate::error::{ApiError, Error};
 use crate::platform::AttemptHeaders;
 use crate::transport::{SdkBody, Sleep, Transport, TransportError, TransportErrorKind};
@@ -165,6 +166,16 @@ mod trace {
         tracing::warn!("oauth token exchange failed; applying an alternative credential");
     }
 
+    /// The API answered 401 to the cached OAuth token and fetching a
+    /// replacement failed, so the request returns that 401. Only the error's
+    /// class is logged: the exchange error can carry server-supplied text.
+    pub(super) fn oauth_refresh_failed(error: &crate::error::Error) {
+        tracing::warn!(
+            error_class = class(error),
+            "oauth token refresh after a 401 failed; returning the 401"
+        );
+    }
+
     /// Reduces an [`crate::error::Error`] to a static, body-free label.
     ///
     /// The wildcard arm is load-bearing: `Error` is `#[non_exhaustive]` and
@@ -197,6 +208,7 @@ mod trace {
     pub(super) fn failed(_: &crate::transport::TransportError, _: u32) {}
     pub(super) fn decode_failed(_: http::StatusCode, _: &crate::error::Error) {}
     pub(super) fn oauth_fallback() {}
+    pub(super) fn oauth_refresh_failed(_: &crate::error::Error) {}
 }
 
 /// Records that a failed client-credentials exchange fell back to another
@@ -209,6 +221,16 @@ mod trace {
 #[allow(dead_code)]
 pub(crate) fn trace_oauth_fallback() {
     trace::oauth_fallback();
+}
+
+/// Records that the token refresh following a 401 failed, so the 401 the
+/// caller gets still leaves a trace of why the token was not replaced.
+///
+/// Unused — hence the allow — when the SDK's client-credentials token backs
+/// no credential a request applies.
+#[allow(dead_code)]
+pub(crate) fn trace_oauth_refresh_failed(error: &crate::error::Error) {
+    trace::oauth_refresh_failed(error);
 }
 
 /// Retry policy applied to every request issued by the client.
@@ -267,10 +289,8 @@ impl RetryPolicy {
 /// download) is never deadline-killed, while a *buffered* one is bounded
 /// separately by [`read_with_deadline`].
 ///
-/// `keyed` is set by the caller when the request carries an idempotency key, so
-/// a possibly-processed failure (see `should_retry_status`) on a
-/// non-idempotent method (POST/PATCH) can still be safely replayed — the
-/// server deduplicates the retry by that key.
+/// Which failures retry does not depend on the method or an idempotency key:
+/// see [`should_retry_status`] and [`is_retryable_transport`].
 ///
 /// # Errors
 ///
@@ -283,38 +303,29 @@ pub(crate) async fn send_with_retries(
     request: http::Request<SdkBody>,
     max_retries: u32,
     deadline: Option<Duration>,
-    keyed: bool,
 ) -> Result<http::Response<SdkBody>, Error> {
     let stamp = AttemptHeaders::plan(request.headers(), deadline);
-    send_attempts(transport, sleep, request, max_retries, deadline, keyed, stamp).await
+    send_attempts(transport, sleep, request, max_retries, deadline, stamp).await
 }
 
 /// The retry loop behind [`send_with_retries`]; `stamp` decides which
 /// per-attempt headers each attempt carries.
 ///
 /// Called directly, with `AttemptHeaders::default()` (no attempt headers), by
-/// the two requests that are not ordinary API calls and so carry none of the
-/// SDK's `X-Scalar-*` headers: the OAuth token exchange, whose endpoint may
-/// belong to a separate identity provider, and a signed-URL fetch, which sends
-/// only the headers the signed URL approved.
+/// the requests that are not ordinary API calls and so carry none of the SDK's
+/// `X-Scalar-*` headers: the OAuth token exchange, whose endpoint may belong to
+/// a separate identity provider, and a fetch of or upload to a URL a response
+/// named, on a host nobody configured. A fetch of a URL this SDK signed, on the
+/// API's own host, passes a plan of its own, as `send_with_retries` would.
 pub(crate) async fn send_attempts(
     transport: &dyn Transport,
     sleep: &dyn Sleep,
     request: http::Request<SdkBody>,
     max_retries: u32,
     deadline: Option<Duration>,
-    keyed: bool,
     stamp: AttemptHeaders,
 ) -> Result<http::Response<SdkBody>, Error> {
     let policy = RetryPolicy::new(max_retries);
-    // Whether a *possibly-processed* failure may be replayed: retrying a
-    // POST/PATCH that the server already processed (but whose response was
-    // lost to a 5xx or a timeout) would duplicate the side effect — unless an
-    // idempotency key lets the server dedupe the replay. Rejected-without-
-    // processing statuses (408/429/503) and failed *connections* never ran the
-    // request, so they retry for any method (see should_retry_status and
-    // is_retryable_transport).
-    let idempotent = keyed || is_idempotent(request.method());
     let mut attempt: u32 = 0;
     loop {
         // A one-shot streaming body cannot be replayed; send the original once
@@ -340,18 +351,10 @@ pub(crate) async fn send_attempts(
         trace::attempt(current.method(), current.uri(), attempt);
         match execute_with_deadline(transport, sleep, current, deadline).await {
             Ok(response) => {
-                if attempt < policy.max_retries && should_retry_response(&response, idempotent) {
+                if attempt < policy.max_retries && should_retry_response(&response) {
                     // `source` is carried alongside the delay purely so the
                     // retry event can say whether the server dictated the wait.
-                    let (delay, source) = match retry_after(response.headers()) {
-                        // Within the ceiling the server's delay is honored in
-                        // full: sleeping less (e.g. clamping to max_backoff)
-                        // would replay into the same rate-limit window. A
-                        // longer delay is not waited out; it falls back to the
-                        // client's own backoff like a missing header.
-                        Some(after) if after <= RETRY_AFTER_CEILING => (after, "retry-after"),
-                        _ => (backoff(&policy, attempt), "backoff"),
-                    };
+                    let (delay, source) = status_retry_wait(response.headers(), &policy, attempt);
                     trace::retry_status(response.status(), delay, source);
                     attempt += 1;
                     // Drain the discarded error body (bounded in size and time)
@@ -365,7 +368,7 @@ pub(crate) async fn send_attempts(
                 return Ok(response);
             }
             Err(error) => {
-                if attempt < policy.max_retries && is_retryable_transport(&error, idempotent) {
+                if attempt < policy.max_retries && is_retryable_transport(&error) {
                     let delay = backoff(&policy, attempt);
                     trace::retry_transport(&error, delay);
                     sleep.sleep(delay).await;
@@ -422,8 +425,8 @@ async fn execute_with_deadline(
 /// through here.
 ///
 /// This sits *outside* `send_with_retries` on purpose, so a body timeout gets
-/// zero retries — the request already reached the server and may not be
-/// idempotent — while a stalled header phase still gets `max_retries` attempts.
+/// zero retries — the server has already answered — while a stalled header
+/// phase still gets `max_retries` attempts.
 ///
 /// # Errors
 ///
@@ -539,6 +542,19 @@ pub(crate) async fn collect_truncated(body: SdkBody, cap: usize) -> (Bytes, bool
 /// does not match `T`, [`Error::ResponseTooLarge`] when a success body exceeds
 /// `cap`, or [`Error::Transport`] when a success body stream fails mid-read.
 pub async fn decode_json<T: DeserializeOwned>(response: http::Response<SdkBody>, cap: usize) -> Result<T, Error> {
+    decode_json_response(response, cap).await.map(|response| response.data)
+}
+
+/// Like [`decode_json`], but keeps the status, headers and request id of a
+/// success with the decoded body (`.send_with_response()`).
+///
+/// # Errors
+///
+/// As [`decode_json`].
+pub(crate) async fn decode_json_response<T: DeserializeOwned>(
+    response: http::Response<SdkBody>,
+    cap: usize,
+) -> Result<Response<T>, Error> {
     let (parts, body) = response.into_parts();
     let request_id = request_id(&parts.headers);
     // Status first: only success bodies may fail collection. Collecting before
@@ -554,14 +570,16 @@ pub async fn decode_json<T: DeserializeOwned>(response: http::Response<SdkBody>,
         // A successful response with an empty body (a 204, or a 200/202 with no
         // content) is not valid JSON; decode it as `null` so `Option<T>` and
         // unit-like return types succeed instead of failing with an EOF error.
-        if bytes.is_empty() {
-            return serde_json::from_slice(b"null")
-                .map_err(Error::from)
-                .inspect_err(|error| trace::decode_failed(parts.status, error));
-        }
-        serde_json::from_slice(&bytes)
+        let json: &[u8] = if bytes.is_empty() { b"null" } else { &bytes };
+        let data = serde_json::from_slice(json)
             .map_err(Error::from)
-            .inspect_err(|error| trace::decode_failed(parts.status, error))
+            .inspect_err(|error| trace::decode_failed(parts.status, error))?;
+        Ok(Response {
+            status: parts.status.as_u16(),
+            headers: parts.headers,
+            request_id,
+            data,
+        })
     } else {
         let (bytes, truncated) = collect_truncated(body, cap).await;
         Err(Error::from(ApiError::from_parts(
@@ -587,14 +605,33 @@ pub async fn decode_json<T: DeserializeOwned>(response: http::Response<SdkBody>,
 /// `cap`), [`Error::ResponseTooLarge`] when a success body exceeds `cap`, or
 /// [`Error::Transport`] when a success body stream fails mid-read.
 pub async fn decode_bytes(response: http::Response<SdkBody>, cap: usize) -> Result<Bytes, Error> {
+    decode_bytes_response(response, cap).await.map(|response| response.data)
+}
+
+/// Like [`decode_bytes`], but keeps the status, headers and request id of a
+/// success with the body (`.send_with_response()`).
+///
+/// # Errors
+///
+/// As [`decode_bytes`].
+pub(crate) async fn decode_bytes_response(
+    response: http::Response<SdkBody>,
+    cap: usize,
+) -> Result<Response<Bytes>, Error> {
     let (parts, body) = response.into_parts();
     let request_id = request_id(&parts.headers);
     // Status first — see `decode_json` for why error bodies must not be able
     // to fail collection.
     if parts.status.is_success() {
-        collect_capped(body, cap)
+        let data = collect_capped(body, cap)
             .await
-            .inspect_err(|error| trace::decode_failed(parts.status, error))
+            .inspect_err(|error| trace::decode_failed(parts.status, error))?;
+        Ok(Response {
+            status: parts.status.as_u16(),
+            headers: parts.headers,
+            request_id,
+            data,
+        })
     } else {
         let (bytes, truncated) = collect_truncated(body, cap).await;
         Err(Error::from(ApiError::from_parts(
@@ -619,11 +656,29 @@ pub async fn decode_bytes(response: http::Response<SdkBody>, cap: usize) -> Resu
 /// Returns [`Error::Api`] for a non-success status, its body truncated at
 /// `cap`.
 pub async fn decode_empty(response: http::Response<SdkBody>, cap: usize) -> Result<(), Error> {
+    decode_empty_response(response, cap).await.map(|response| response.data)
+}
+
+/// Like [`decode_empty`], but keeps the status, headers and request id of a
+/// success (`.send_with_response()`).
+///
+/// # Errors
+///
+/// As [`decode_empty`].
+pub(crate) async fn decode_empty_response(
+    response: http::Response<SdkBody>,
+    cap: usize,
+) -> Result<Response<()>, Error> {
     let (parts, body) = response.into_parts();
     let request_id = request_id(&parts.headers);
     if parts.status.is_success() {
         drain_for_reuse(body).await;
-        Ok(())
+        Ok(Response {
+            status: parts.status.as_u16(),
+            headers: parts.headers,
+            request_id,
+            data: (),
+        })
     } else {
         let (bytes, truncated) = collect_truncated(body, cap).await;
         Err(Error::from(ApiError::from_parts(
@@ -710,13 +765,12 @@ pub(crate) async fn send_following_redirects(
     request: http::Request<SdkBody>,
     max_retries: u32,
     deadline: Option<Duration>,
-    keyed: bool,
     credentials: CredentialPlacement,
 ) -> Result<http::Response<SdkBody>, Error> {
     // Every request the client builds has an absolute URI; one that does not
     // parse has nowhere to resolve a `Location` against, so it is sent as is.
     let Ok(mut current) = url::Url::parse(&request.uri().to_string()) else {
-        return send_with_retries(transport, sleep, request, max_retries, deadline, keyed).await;
+        return send_with_retries(transport, sleep, request, max_retries, deadline).await;
     };
     let origin = current.origin();
     let query_credentials: Vec<(String, String)> = current
@@ -725,13 +779,14 @@ pub(crate) async fn send_following_redirects(
         .map(|(name, value)| (name.into_owned(), value.into_owned()))
         .collect();
     let mut method = request.method().clone();
+    let original_method = method.clone();
     let mut headers = request.headers().clone();
     let version = request.version();
     let extensions = request.extensions().clone();
     // Kept for hops that resend the body; `None` for a one-shot stream.
     let mut replay = request.body().try_replay();
     let mut left_origin = false;
-    let mut response = send_with_retries(transport, sleep, request, max_retries, deadline, keyed).await?;
+    let mut response = send_with_retries(transport, sleep, request, max_retries, deadline).await?;
     let mut hops = 0;
     loop {
         let status = response.status().as_u16();
@@ -818,9 +873,24 @@ pub(crate) async fn send_following_redirects(
         *next.extensions_mut() = extensions.clone();
         hops += 1;
         current = target;
-        response = send_with_retries(transport, sleep, next, max_retries, deadline, keyed).await?;
+        response = send_with_retries(transport, sleep, next, max_retries, deadline).await?;
+        if left_origin || method != original_method {
+            response.extensions_mut().insert(RedirectChangedRequest);
+        }
     }
 }
+
+/// Marks a response [`send_following_redirects`] reached through a redirect
+/// that left the first request's origin or changed its method.
+///
+/// The OAuth 401 retry reads it. A cross-origin hop dropped the token, so its
+/// 401 says nothing about the token; a method rewrite (a 303, or a 301/302
+/// answering a POST) follows a request the server may already have processed,
+/// so replaying it is unsafe. A same-origin, method-preserving hop (a 307/308,
+/// a trailing-slash redirect) carries the token unchanged and leaves no mark:
+/// its 401 is the API refusing the token, like a 401 with no redirect at all.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RedirectChangedRequest;
 
 /// The error a refused or exhausted redirect fails with: a connection-level
 /// failure, since no response the caller asked for was reached.
@@ -843,19 +913,31 @@ pub(crate) fn request_id(headers: &HeaderMap) -> Option<String> {
 /// status taxonomy in [`should_retry_status`]: `false` suppresses a retry the
 /// status would allow (a 503 the server knows will not clear), and `true`
 /// forces one the status would refuse (a 400 caused by a transient upstream
-/// condition), for any method — the server is asserting that replaying the
-/// request is safe, which is exactly what the method-based rule could only
-/// guess at. Every other bound still applies: the retry stays within
+/// condition). Every other bound still applies: the retry stays within
 /// `max_retries`, a non-replayable streaming body is still sent once, and the
 /// delay still follows `Retry-After` or the backoff. A success or redirect is
 /// never retried whatever the header says, and any other header value is
 /// ignored, leaving the status taxonomy in charge.
-fn should_retry_response(response: &http::Response<SdkBody>, idempotent: bool) -> bool {
-    let status = response.status().as_u16();
-    if status < 400 {
-        return false;
+fn should_retry_response(response: &http::Response<SdkBody>) -> bool {
+    should_retry(response.status().as_u16(), response.headers())
+}
+
+/// [`should_retry_response`]'s rule on a status and its headers, which a
+/// signed upload's part retry also applies to the error the part failed with.
+fn should_retry(status: u16, headers: &http::HeaderMap) -> bool {
+    status >= 400 && server_retry_directive(headers).unwrap_or_else(|| should_retry_status(status))
+}
+
+/// The wait before retrying an error status, and where it came from for the
+/// retry event: the server's `Retry-After` when within the ceiling, honored
+/// in full (sleeping less, e.g. clamping to `max_backoff`, would replay into
+/// the same rate-limit window); a longer one is not waited out and falls back
+/// to the client's own backoff, like a missing header.
+fn status_retry_wait(headers: &http::HeaderMap, policy: &RetryPolicy, attempt: u32) -> (Duration, &'static str) {
+    match retry_after(headers) {
+        Some(after) if after <= RETRY_AFTER_CEILING => (after, "retry-after"),
+        _ => (backoff(policy, attempt), "backoff"),
     }
-    server_retry_directive(response.headers()).unwrap_or_else(|| should_retry_status(status, idempotent))
 }
 
 /// Reads the `x-should-retry` header: `Some(true)` for `true`, `Some(false)`
@@ -871,60 +953,26 @@ fn server_retry_directive(headers: &HeaderMap) -> Option<bool> {
     }
 }
 
-/// Whether a response status is worth retrying for this request, absent an
-/// `x-should-retry` directive from the server (see [`should_retry_response`]).
+/// Whether a response status is worth retrying, absent an `x-should-retry`
+/// directive from the server (see [`should_retry_response`]).
 ///
-/// The taxonomy splits on whether the server may have run the request:
-///
-/// - 408 (request timeout), 429 (rate limited), and 503 (unavailable) mean the
-///   request was REJECTED without being processed, so a replay cannot
-///   duplicate a side effect — every method retries these, POST included.
-/// - Other 5xx (500, 502, 504, …) may have executed before failing, so they
-///   replay only when the request is idempotent or carries an idempotency key
-///   the server can dedupe on.
-///
-/// 409 Conflict is deliberately NOT retried: it reports a semantic conflict
-/// (version mismatch, duplicate resource) that an identical replay cannot
-/// resolve — blindly retrying it only hammers the server. 501 Not Implemented
-/// is excluded from the retryable 5xx for the same reason: it is a permanent
-/// condition (the server does not support the method), so no replay can ever
-/// succeed.
-fn should_retry_status(status: u16, idempotent: bool) -> bool {
-    match status {
-        408 | 429 | 503 => true,
-        // 501 is permanent — the server does not implement the request — so
-        // replaying an identical request can never produce a different result.
-        501 => false,
-        _ => idempotent && status >= 500,
-    }
-}
-
-/// Whether a request method is safe to replay (RFC 7231 idempotent methods).
-fn is_idempotent(method: &http::Method) -> bool {
-    matches!(
-        *method,
-        http::Method::GET
-            | http::Method::HEAD
-            | http::Method::PUT
-            | http::Method::DELETE
-            | http::Method::OPTIONS
-            | http::Method::TRACE
-    )
+/// 408 (request timeout), 409 (conflict, commonly a lock timeout), 429 (rate
+/// limited), and every 5xx retry, for any method. This is the policy every
+/// other generated SDK (TypeScript, Python, Go, …) applies, so one API behaves
+/// the same whichever language calls it; a caller that must not replay a
+/// request sets `max_retries(0)` on it, and a server that knows a failure will
+/// not clear says so with `x-should-retry: false`.
+fn should_retry_status(status: u16) -> bool {
+    matches!(status, 408 | 409 | 429) || status >= 500
 }
 
 /// Whether a transport error is transient enough to retry.
 ///
-/// A `Connect` failure means the request never reached the server, so it is
-/// safe to retry for any method. A `Timeout` may have been received and
-/// processed by the server, so it is only replayed for idempotent (or
-/// idempotency-keyed) requests. This classification is load-bearing: a BYO
-/// transport that lumps everything into `Other` loses connect-retry.
-fn is_retryable_transport(error: &TransportError, idempotent: bool) -> bool {
-    match error.kind() {
-        TransportErrorKind::Connect => true,
-        TransportErrorKind::Timeout => idempotent,
-        _ => false,
-    }
+/// A failed connection and a timeout retry for any method, as they do in the
+/// TypeScript SDK this policy follows. This classification is load-bearing: a BYO transport
+/// that lumps everything into `Other` loses these retries.
+fn is_retryable_transport(error: &TransportError) -> bool {
+    matches!(error.kind(), TransportErrorKind::Connect | TransportErrorKind::Timeout)
 }
 
 /// Parses the server's requested retry delay: `retry-after-ms`, then a
@@ -933,7 +981,7 @@ fn is_retryable_transport(error: &TransportError, idempotent: bool) -> bool {
 /// `retry-after-ms` is a number of milliseconds, possibly fractional, which
 /// rate limiters send when whole seconds are too coarse; it wins over
 /// `Retry-After` when both are present and usable. `Retry-After` is
-/// `delta-seconds` (a whole number) or an HTTP-date; the latter is resolved to
+/// `delta-seconds` or an HTTP-date; the latter is resolved to
 /// a delay from now (servers commonly send it on 429/503). The caller honors
 /// the delay in full up to [`RETRY_AFTER_CEILING`] and falls back to its own
 /// backoff beyond it. A zero delay, a date already past, and anything
@@ -944,15 +992,27 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
         .get("retry-after-ms")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<f64>().ok())
-        .filter(|millis| millis.is_finite() && *millis > 0.0);
-    if let Some(millis) = millis {
+        .filter(|millis| millis.is_finite() && *millis > 0.0)
         // Clamped before the conversion, which panics on a value past
         // `Duration::MAX`; anything above the ceiling is ignored by the caller.
-        return Some(Duration::from_secs_f64(millis.min(1e12) / 1000.0));
+        // A value below a nanosecond rounds to zero, which is no delay.
+        .map(|millis| Duration::from_secs_f64(millis.min(1e12) / 1000.0))
+        .filter(|delay| !delay.is_zero());
+    if millis.is_some() {
+        return millis;
     }
     let value = headers.get(http::header::RETRY_AFTER)?.to_str().ok()?.trim();
-    if let Ok(seconds) = value.parse::<u64>() {
-        return (seconds > 0).then(|| Duration::from_secs(seconds));
+    // Fractional seconds (`1.5`) are honored, as the other generated SDKs
+    // honor them, though RFC 9110 spells `delta-seconds` as whole digits: a
+    // server that sends one means the delay, and falling back to the backoff
+    // would replay early into its rate-limit window.
+    if let Ok(seconds) = value.parse::<f64>() {
+        // Clamped before the conversion, as `retry-after-ms` is above; NaN,
+        // infinities, zero (or a value that rounds to it), and negatives fall
+        // back to the backoff.
+        return (seconds.is_finite() && seconds > 0.0)
+            .then(|| Duration::from_secs_f64(seconds.min(1e9)))
+            .filter(|delay| !delay.is_zero());
     }
     retry_after_date(value).map(Duration::from_secs)
 }
@@ -1034,23 +1094,31 @@ fn backoff(policy: &RetryPolicy, attempt: u32) -> Duration {
     jittered(capped)
 }
 
-/// Applies "equal jitter" to a delay: half the delay is fixed and half is
-/// randomized in `[0, delay/2]`, so the result lands in `[delay/2, delay]`.
+/// Shortens a delay by a random amount of up to 25%, so the result lands in
+/// `[0.75 * delay, delay]` — `delay * (1 - 0.25r)`, the jitter every other
+/// generated SDK applies to its backoff.
 ///
 /// Entropy comes from the wall clock's sub-second nanos rather than a `rand`
 /// dependency, keeping the transport runtime zero-dependency; perfect randomness
 /// is unnecessary — the goal is only to desynchronize retries.
 fn jittered(delay: Duration) -> Duration {
-    let half = delay / 2;
-    let span = half.as_nanos() as u64;
-    if span == 0 {
-        return delay;
-    }
     let entropy = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.subsec_nanos())
         .unwrap_or(0);
-    half + Duration::from_nanos(u64::from(entropy) % (span + 1))
+    jittered_with(delay, entropy)
+}
+
+/// The arithmetic behind [`jittered`], with the entropy passed in so tests can
+/// pin both ends of the range: `entropy` (sub-second nanos, below 10^9) maps to
+/// a fraction `r` in `[0, 1)`, and the delay loses `delay * r / 4`.
+fn jittered_with(delay: Duration, entropy: u32) -> Duration {
+    let quarter = delay.as_nanos() / 4;
+    let cut = quarter * u128::from(entropy % 1_000_000_000) / 1_000_000_000;
+    // Configured delays are clamped far below where `cut` outgrows a `u64` of
+    // nanoseconds. Past that, the fallback still cannot underflow: `delay` is
+    // then more than four times `u64::MAX` nanoseconds.
+    delay - Duration::from_nanos(u64::try_from(cut).unwrap_or(u64::MAX))
 }
 
 /// Renders a parameter value as a query/header/path string via serde.
@@ -1336,23 +1404,40 @@ mod tests {
     }
 
     #[test]
-    fn rejected_statuses_retry_for_any_method_but_processed_ones_do_not() {
-        // 408/429/503 rejected the request without running it, so even a
-        // non-idempotent, unkeyed request replays them.
-        assert!(should_retry_status(408, false));
-        assert!(should_retry_status(429, false));
-        assert!(should_retry_status(503, false));
-        // Other 5xx may have executed; they need idempotence or a key.
-        assert!(!should_retry_status(500, false));
-        assert!(should_retry_status(500, true));
-        assert!(!should_retry_status(502, false));
-        assert!(should_retry_status(504, true));
-        // 409 reports a semantic conflict a blind replay cannot resolve.
-        assert!(!should_retry_status(409, true));
-        // 501 is a permanent not-implemented condition: never retried, even
-        // for idempotent or keyed requests.
-        assert!(!should_retry_status(501, true));
-        assert!(!should_retry_status(501, false));
+    fn retryable_statuses_match_the_other_targets() {
+        // 408, 409, 429, and every 5xx retry; the method plays no part, as in
+        // every other generated SDK.
+        for status in [408, 409, 429, 500, 501, 502, 503, 504, 599] {
+            assert!(should_retry_status(status), "{status} must retry");
+        }
+        for status in [400, 401, 403, 404, 410, 422] {
+            assert!(!should_retry_status(status), "{status} must not retry");
+        }
+    }
+
+    #[test]
+    fn connection_failures_and_timeouts_retry_but_other_transport_errors_do_not() {
+        let error = |kind| TransportError::msg(kind, "scripted");
+        assert!(is_retryable_transport(&error(TransportErrorKind::Connect)));
+        assert!(is_retryable_transport(&error(TransportErrorKind::Timeout)));
+        assert!(!is_retryable_transport(&error(TransportErrorKind::Other)));
+    }
+
+    #[test]
+    fn jitter_shortens_a_delay_by_at_most_a_quarter() {
+        let delay = Duration::from_secs(8);
+        // No entropy keeps the full delay; the largest entropy approaches 0.75d.
+        assert_eq!(jittered_with(delay, 0), delay);
+        assert_eq!(jittered_with(delay, 500_000_000), Duration::from_secs(7));
+        let shortest = jittered_with(delay, 999_999_999);
+        assert!(
+            shortest > Duration::from_secs(6) && shortest < Duration::from_millis(6_001),
+            "{shortest:?}"
+        );
+        // The clock-driven form stays inside the same range.
+        let sampled = jittered(delay);
+        assert!(sampled >= Duration::from_secs(6) && sampled <= delay, "{sampled:?}");
+        assert_eq!(jittered_with(Duration::ZERO, 999_999_999), Duration::ZERO);
     }
 
     /// A filter object standing in for a generated `deepObject` query param.
@@ -1587,8 +1672,7 @@ mod tests {
             .expect("statically valid response parts must build")
     }
 
-    /// Builds a POST request: non-idempotent and unkeyed, the strictest case
-    /// for the retry taxonomy.
+    /// Builds a POST request carrying no idempotency key.
     fn post_request() -> http::Request<SdkBody> {
         http::Request::builder()
             .method(http::Method::POST)
@@ -1603,7 +1687,7 @@ mod tests {
         // honored in full, not clamped back into the same rate-limit window.
         let transport = ScriptedTransport::new(vec![scripted(429, Some(45), "slow down"), scripted(200, None, "{}")]);
         let sleep = RecordingSleep::default();
-        let response = send_with_retries(&transport, &sleep, post_request(), 2, None, false)
+        let response = send_with_retries(&transport, &sleep, post_request(), 2, None)
             .await
             .expect("scripted attempts cannot fail at the transport level");
         assert_eq!(response.status(), 200);
@@ -1626,7 +1710,7 @@ mod tests {
         // 503 retries for every method by default; the server's `false` wins.
         let transport = ScriptedTransport::new(vec![directed(503, "false")]);
         let sleep = RecordingSleep::default();
-        let response = send_with_retries(&transport, &sleep, post_request(), 2, None, false)
+        let response = send_with_retries(&transport, &sleep, post_request(), 2, None)
             .await
             .expect("scripted attempts cannot fail at the transport level");
         assert_eq!(response.status(), 503);
@@ -1635,16 +1719,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn should_retry_true_forces_a_retry_on_an_unkeyed_post() {
-        // Neither 400 nor 409 is retried by status alone, and a POST is the
-        // strictest method; the server's `true` still forces each replay.
+    async fn should_retry_true_forces_a_retry_the_status_would_refuse() {
+        // Neither 400 nor 422 is retried by status alone; the server's `true`
+        // still forces each replay.
         let transport = ScriptedTransport::new(vec![
             directed(400, "true"),
-            directed(409, " true "),
+            directed(422, " true "),
             scripted(200, None, "{}"),
         ]);
         let sleep = RecordingSleep::default();
-        let response = send_with_retries(&transport, &sleep, post_request(), 2, None, false)
+        let response = send_with_retries(&transport, &sleep, post_request(), 2, None)
             .await
             .expect("scripted attempts cannot fail at the transport level");
         assert_eq!(response.status(), 200);
@@ -1655,7 +1739,7 @@ mod tests {
     async fn should_retry_true_stays_within_max_retries() {
         let transport = ScriptedTransport::new(vec![directed(400, "true"), directed(400, "true")]);
         let sleep = RecordingSleep::default();
-        let response = send_with_retries(&transport, &sleep, post_request(), 1, None, false)
+        let response = send_with_retries(&transport, &sleep, post_request(), 1, None)
             .await
             .expect("scripted attempts cannot fail at the transport level");
         assert_eq!(response.status(), 400);
@@ -1664,12 +1748,12 @@ mod tests {
 
     #[test]
     fn should_retry_header_never_retries_a_success_and_ignores_other_values() {
-        assert!(!should_retry_response(&directed(200, "true"), true));
-        assert!(!should_retry_response(&directed(302, "true"), true));
+        assert!(!should_retry_response(&directed(200, "true")));
+        assert!(!should_retry_response(&directed(302, "true")));
         // An unrecognized value leaves the status taxonomy in charge.
-        assert!(should_retry_response(&directed(503, "TRUE"), false));
-        assert!(!should_retry_response(&directed(400, "yes"), true));
-        assert!(!should_retry_response(&directed(409, "1"), true));
+        assert!(should_retry_response(&directed(503, "TRUE")));
+        assert!(should_retry_response(&directed(409, "1")));
+        assert!(!should_retry_response(&directed(400, "yes")));
     }
 
     #[test]
@@ -1694,6 +1778,12 @@ mod tests {
         assert_eq!(header("-5"), None);
         assert_eq!(header("soon"), None);
         assert_eq!(header("7"), Some(Duration::from_secs(7)));
+        // Fractional seconds are honored, as the other generated SDKs honor them.
+        assert_eq!(header("1.5"), Some(Duration::from_millis(1500)));
+        assert_eq!(header("0.0"), None);
+        assert_eq!(header("1e-10"), None);
+        assert_eq!(header("inf"), None);
+        assert_eq!(header("NaN"), None);
         // `retry-after-ms` wins when it is a positive number of milliseconds.
         let millis = |ms: &str, seconds: Option<&str>| {
             let mut headers = HeaderMap::new();
@@ -1711,6 +1801,7 @@ mod tests {
         assert_eq!(millis("0", Some("7")), Some(Duration::from_secs(7)));
         assert_eq!(millis("soon", None), None);
         assert_eq!(millis("NaN", None), None);
+        assert_eq!(millis("1e-10", Some("7")), Some(Duration::from_secs(7)));
         // A date in the future resolves to a delay from now.
         assert!(header("Fri, 01 Jan 9999 00:00:00 GMT").is_some_and(|delay| delay > Duration::from_secs(60)));
     }
@@ -1827,17 +1918,9 @@ mod tests {
             scripted(200, None, "{}"),
         ]);
         let request = credentialed_post("https://api.example.com/v1/items?api_key=q", SdkBody::from_bytes("{}"));
-        let response = send_following_redirects(
-            &transport,
-            &RecordingSleep::default(),
-            request,
-            0,
-            None,
-            false,
-            PLACEMENT,
-        )
-        .await
-        .expect("the chain ends in a 200");
+        let response = send_following_redirects(&transport, &RecordingSleep::default(), request, 0, None, PLACEMENT)
+            .await
+            .expect("the chain ends in a 200");
         assert_eq!(response.status(), 200);
         let seen = transport.seen();
         assert_eq!(seen.len(), 3);
@@ -1870,17 +1953,9 @@ mod tests {
             .header("x-api-key", "key")
             .body(SdkBody::empty())
             .expect("statically valid request parts must build");
-        send_following_redirects(
-            &transport,
-            &RecordingSleep::default(),
-            request,
-            0,
-            None,
-            false,
-            PLACEMENT,
-        )
-        .await
-        .expect("the chain ends in a 200");
+        send_following_redirects(&transport, &RecordingSleep::default(), request, 0, None, PLACEMENT)
+            .await
+            .expect("the chain ends in a 200");
         let seen = transport.seen();
         assert_eq!(seen[1].uri, "https://api.example.com/landing?y=2&api_key=q");
         assert!(seen[1].headers.contains_key(http::header::AUTHORIZATION));
@@ -1892,17 +1967,9 @@ mod tests {
         for status in [301, 302, 303] {
             let transport = RedirectingTransport::new(vec![redirect(status, "/landing"), scripted(200, None, "{}")]);
             let request = credentialed_post("https://api.example.com/items", SdkBody::from_bytes("{}"));
-            send_following_redirects(
-                &transport,
-                &RecordingSleep::default(),
-                request,
-                0,
-                None,
-                false,
-                PLACEMENT,
-            )
-            .await
-            .expect("the chain ends in a 200");
+            send_following_redirects(&transport, &RecordingSleep::default(), request, 0, None, PLACEMENT)
+                .await
+                .expect("the chain ends in a 200");
             let seen = transport.seen();
             assert_eq!(seen[1].method, http::Method::GET, "{status}");
             assert_eq!(seen[1].body.as_deref(), Some(&b""[..]), "{status}");
@@ -1921,17 +1988,9 @@ mod tests {
         for (status, location) in cases {
             let transport = RedirectingTransport::new(vec![redirect(status, location)]);
             let request = credentialed_post("https://api.example.com/items", SdkBody::from_bytes("{}"));
-            let error = send_following_redirects(
-                &transport,
-                &RecordingSleep::default(),
-                request,
-                0,
-                None,
-                false,
-                PLACEMENT,
-            )
-            .await
-            .expect_err("the redirect must be refused");
+            let error = send_following_redirects(&transport, &RecordingSleep::default(), request, 0, None, PLACEMENT)
+                .await
+                .expect_err("the redirect must be refused");
             assert!(matches!(error, Error::Transport(_)), "{location}: {error:?}");
             assert_eq!(transport.seen().len(), 1, "{location}");
         }
@@ -1940,17 +1999,9 @@ mod tests {
         let transport = RedirectingTransport::new(vec![redirect(307, "/landing")]);
         let stream = futures_util::stream::iter(vec![Ok::<Bytes, TransportError>(Bytes::from_static(b"{}"))]);
         let request = credentialed_post("https://api.example.com/items", SdkBody::from_stream(stream));
-        let error = send_following_redirects(
-            &transport,
-            &RecordingSleep::default(),
-            request,
-            0,
-            None,
-            false,
-            PLACEMENT,
-        )
-        .await
-        .expect_err("a one-shot body cannot be resent");
+        let error = send_following_redirects(&transport, &RecordingSleep::default(), request, 0, None, PLACEMENT)
+            .await
+            .expect_err("a one-shot body cannot be resent");
         assert!(matches!(error, Error::Transport(_)), "{error:?}");
         assert_eq!(transport.seen().len(), 1);
     }
@@ -1962,17 +2013,9 @@ mod tests {
             .uri("https://api.example.com/loop")
             .body(SdkBody::empty())
             .expect("statically valid request parts must build");
-        let error = send_following_redirects(
-            &transport,
-            &RecordingSleep::default(),
-            request,
-            0,
-            None,
-            false,
-            PLACEMENT,
-        )
-        .await
-        .expect_err("a loop must fail");
+        let error = send_following_redirects(&transport, &RecordingSleep::default(), request, 0, None, PLACEMENT)
+            .await
+            .expect_err("a loop must fail");
         assert!(matches!(error, Error::Transport(_)), "{error:?}");
         assert_eq!(transport.seen().len(), MAX_REDIRECTS + 1);
     }
@@ -1984,17 +2027,9 @@ mod tests {
             .uri("https://api.example.com/items")
             .body(SdkBody::empty())
             .expect("statically valid request parts must build");
-        let response = send_following_redirects(
-            &transport,
-            &RecordingSleep::default(),
-            request,
-            0,
-            None,
-            false,
-            PLACEMENT,
-        )
-        .await
-        .expect("a 304 is returned as is");
+        let response = send_following_redirects(&transport, &RecordingSleep::default(), request, 0, None, PLACEMENT)
+            .await
+            .expect("a 304 is returned as is");
         assert_eq!(response.status(), 304);
         assert_eq!(transport.seen().len(), 1);
     }
@@ -2010,7 +2045,7 @@ mod tests {
             .expect("statically valid response parts must build");
         let transport = ScriptedTransport::new(vec![first, scripted(200, None, "{}")]);
         let sleep = RecordingSleep::default();
-        let response = send_with_retries(&transport, &sleep, post_request(), 1, None, false)
+        let response = send_with_retries(&transport, &sleep, post_request(), 1, None)
             .await
             .expect("the retry answers");
         assert_eq!(response.status(), 200);
@@ -2026,7 +2061,7 @@ mod tests {
             scripted(200, None, "{}"),
         ]);
         let sleep = RecordingSleep::default();
-        let response = send_with_retries(&transport, &sleep, post_request(), 2, None, false)
+        let response = send_with_retries(&transport, &sleep, post_request(), 2, None)
             .await
             .expect("scripted attempts cannot fail at the transport level");
         assert_eq!(response.status(), 200);
@@ -2046,16 +2081,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn possibly_processed_500_is_not_replayed_for_an_unkeyed_post() {
-        // The taxonomy's other half: a 500 may have executed the POST, so an
-        // unkeyed request must not replay it.
-        let transport = ScriptedTransport::new(vec![scripted(500, None, "{}")]);
+    async fn a_post_replays_conflicts_and_server_errors_like_the_other_targets() {
+        // A POST carrying no idempotency key retries 409, 500, and 501 as every
+        // other generated SDK does.
+        let transport = ScriptedTransport::new(vec![
+            scripted(409, None, "{}"),
+            scripted(500, None, "{}"),
+            scripted(501, None, "{}"),
+            scripted(200, None, "{}"),
+        ]);
         let sleep = RecordingSleep::default();
-        let response = send_with_retries(&transport, &sleep, post_request(), 2, None, false)
+        let response = send_with_retries(&transport, &sleep, post_request(), 3, None)
             .await
             .expect("scripted attempts cannot fail at the transport level");
-        assert_eq!(response.status(), 500);
-        assert_eq!(transport.calls(), 1);
+        assert_eq!(response.status(), 200);
+        assert_eq!(transport.calls(), 4);
+    }
+
+    /// A transport whose first attempt times out and whose second answers 200.
+    #[derive(Debug, Default)]
+    struct TimeoutThenOk(std::sync::atomic::AtomicUsize);
+
+    impl Transport for TimeoutThenOk {
+        fn execute(
+            &self,
+            _request: http::Request<SdkBody>,
+        ) -> crate::transport::BoxFuture<'_, Result<http::Response<SdkBody>, TransportError>> {
+            let call = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let result = if call == 0 {
+                Err(TransportError::msg(TransportErrorKind::Timeout, "scripted timeout"))
+            } else {
+                Ok(scripted(200, None, "{}"))
+            };
+            Box::pin(std::future::ready(result))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_post_is_replayed() {
+        let transport = TimeoutThenOk::default();
+        let sleep = RecordingSleep::default();
+        let response = send_with_retries(&transport, &sleep, post_request(), 1, None)
+            .await
+            .expect("the replay answers");
+        assert_eq!(response.status(), 200);
+        assert_eq!(transport.0.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -2347,7 +2417,7 @@ mod tests {
                         .expect("statically valid request parts must build");
                     let transport =
                         ScriptedTransport::new(vec![scripted(429, Some(1), "slow down"), scripted(200, None, "{}")]);
-                    send_with_retries(&transport, &RecordingSleep::default(), request, 2, None, false)
+                    send_with_retries(&transport, &RecordingSleep::default(), request, 2, None)
                         .await
                         .expect("scripted attempts cannot fail at the transport level");
 
@@ -2420,6 +2490,26 @@ mod tests {
                 rendered.matches('=').count(),
                 1,
                 "the event must carry no fields: {rendered}"
+            );
+        }
+
+        /// A failed refresh after a 401 names the error's class and nothing
+        /// from the error itself, which can carry server-supplied text.
+        #[test]
+        fn the_oauth_refresh_failure_event_carries_only_the_error_class() {
+            let error = crate::error::Error::Config("server said: tok_secret".to_string());
+            let rendered = capture(|| trace_oauth_refresh_failed(&error));
+            assert!(
+                rendered.contains("oauth token refresh after a 401 failed"),
+                "refresh event missing: {rendered}"
+            );
+            assert!(
+                rendered.contains("error_class=\"other\""),
+                "error class missing: {rendered}"
+            );
+            assert!(
+                !rendered.contains("tok_secret"),
+                "exchange error text leaked: {rendered}"
             );
         }
     }
