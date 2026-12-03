@@ -117,6 +117,357 @@ async fn oauth_fetches_one_token_and_reuses_it() {
     }
 }
 
+/// A token the API answers with 401 is dropped, a new one fetched, and the
+/// request sent once more with it: a revoked or rotated token fails one
+/// attempt, not every request until the process restarts.
+#[tokio::test]
+async fn oauth_refreshes_a_rejected_token_and_retries_once() {
+    let mock = MockTransport::new();
+    mock.enqueue(200, TOKEN_RESPONSE);
+    mock.enqueue(401, "{}");
+    mock.enqueue(200, "{\"access_token\":\"refreshed-access-token\",\"expires_in\":3600}");
+    mock.enqueue(200, "{}");
+    let client = Galaxy::builder()
+        .base_url("https://mock.invalid")
+        .transport(mock.clone())
+        .sleeper(InstantSleep)
+        .max_retries(0)
+        .client_id("test-client-id")
+        .client_secret("test-client-secret")
+        .build()
+        .expect("client builds");
+    let result: Result<(), Error> = async {
+        let _ = client.planets().list().send().await?;
+        Ok(())
+    }
+    .await;
+    assert!(result.is_ok(), "the retried call failed: {result:?}");
+    let recorded = mock.requests();
+    assert_eq!(recorded.len(), 4, "expected token, 401, new token, retried request");
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|request| request.uri.to_string().contains("/oauth/token"))
+            .count(),
+        2,
+        "the rejected token must be replaced exactly once"
+    );
+    assert_eq!(
+        recorded[1]
+            .headers
+            .get(::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer mock-access-token")
+    );
+    assert_eq!(
+        recorded[3]
+            .headers
+            .get(::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer refreshed-access-token")
+    );
+}
+
+/// A 401 behind a cross-origin redirect came from a host the token was never
+/// sent to, so it is returned without refreshing the token or replaying the
+/// request.
+#[tokio::test]
+async fn oauth_does_not_refresh_on_a_401_behind_a_cross_origin_redirect() {
+    let mock = MockTransport::new();
+    mock.enqueue(200, TOKEN_RESPONSE);
+    mock.enqueue_response(
+        ::http::Response::builder()
+            .status(303)
+            .header(::http::header::LOCATION, "https://elsewhere.invalid/next")
+            .body(SdkBody::empty())
+            .expect("statically valid response parts must build"),
+    );
+    mock.enqueue(401, "{}");
+    let client = Galaxy::builder()
+        .base_url("https://mock.invalid")
+        .transport(mock.clone())
+        .sleeper(InstantSleep)
+        .max_retries(0)
+        .client_id("test-client-id")
+        .client_secret("test-client-secret")
+        .build()
+        .expect("client builds");
+    let result: Result<(), Error> = async {
+        let _ = client.planets().list().send().await?;
+        Ok(())
+    }
+    .await;
+    assert_eq!(result.as_ref().err().and_then(Error::status), Some(401), "{result:?}");
+    let recorded = mock.requests();
+    assert_eq!(
+        recorded.len(),
+        3,
+        "expected token, redirect, and the redirected request only"
+    );
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|request| request.uri.to_string().contains("/oauth/token"))
+            .count(),
+        1,
+        "a 401 behind a cross-origin redirect must not refresh the token"
+    );
+}
+
+/// A same-origin redirect that keeps the method (a 307, a trailing-slash
+/// redirect) carries the token unchanged, so its 401 is the API refusing the
+/// token: it is replaced and the request sent once more, as with no redirect.
+#[tokio::test]
+async fn oauth_refreshes_on_a_401_behind_a_same_origin_redirect() {
+    let mock = MockTransport::new();
+    mock.enqueue(200, TOKEN_RESPONSE);
+    mock.enqueue_response(
+        ::http::Response::builder()
+            .status(307)
+            .header(::http::header::LOCATION, "/redirected")
+            .body(SdkBody::empty())
+            .expect("statically valid response parts must build"),
+    );
+    mock.enqueue(401, "{}");
+    mock.enqueue(200, "{\"access_token\":\"refreshed-access-token\",\"expires_in\":3600}");
+    mock.enqueue(200, "{}");
+    let client = Galaxy::builder()
+        .base_url("https://mock.invalid")
+        .transport(mock.clone())
+        .sleeper(InstantSleep)
+        .max_retries(0)
+        .client_id("test-client-id")
+        .client_secret("test-client-secret")
+        .build()
+        .expect("client builds");
+    let result: Result<(), Error> = async {
+        let _ = client.planets().list().send().await?;
+        Ok(())
+    }
+    .await;
+    assert!(result.is_ok(), "the retried call failed: {result:?}");
+    let recorded = mock.requests();
+    assert_eq!(
+        recorded.len(),
+        5,
+        "expected token, 307, 401, new token, retried request"
+    );
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|request| request.uri.to_string().contains("/oauth/token"))
+            .count(),
+        2,
+        "a 401 behind a same-origin redirect must replace the token"
+    );
+    assert_eq!(
+        recorded[2]
+            .headers
+            .get(::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer mock-access-token")
+    );
+    assert_eq!(
+        recorded[4]
+            .headers
+            .get(::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer refreshed-access-token")
+    );
+}
+
+/// A replacement the token endpoint refuses leaves the original 401 as the
+/// answer: the call fails with the API rejection, not the exchange error.
+#[tokio::test]
+async fn oauth_refresh_failure_returns_the_rejection() {
+    let mock = MockTransport::new();
+    mock.enqueue(200, TOKEN_RESPONSE);
+    mock.enqueue(401, "{}");
+    // With `max_retries(0)` the replacement exchange is tried once.
+    mock.enqueue(500, "{}");
+    let client = Galaxy::builder()
+        .base_url("https://mock.invalid")
+        .transport(mock.clone())
+        .sleeper(InstantSleep)
+        .max_retries(0)
+        .client_id("test-client-id")
+        .client_secret("test-client-secret")
+        .build()
+        .expect("client builds");
+    let result: Result<(), Error> = async {
+        let _ = client.planets().list().send().await?;
+        Ok(())
+    }
+    .await;
+    assert_eq!(result.as_ref().err().and_then(Error::status), Some(401), "{result:?}");
+    let recorded = mock.requests();
+    assert_eq!(recorded.len(), 3, "expected token, 401, and the failed exchange only");
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|request| request.uri.to_string().contains("/oauth/token"))
+            .count(),
+        2,
+        "the replacement exchange must be attempted exactly once"
+    );
+}
+
+/// A second 401, to the replacement token, is the answer: the call fails
+/// with it instead of refreshing again.
+#[tokio::test]
+async fn oauth_returns_a_second_rejection() {
+    let mock = MockTransport::new();
+    mock.enqueue(200, TOKEN_RESPONSE);
+    mock.enqueue(401, "{}");
+    mock.enqueue(200, "{\"access_token\":\"refreshed-access-token\",\"expires_in\":3600}");
+    mock.enqueue(401, "{}");
+    let client = Galaxy::builder()
+        .base_url("https://mock.invalid")
+        .transport(mock.clone())
+        .sleeper(InstantSleep)
+        .max_retries(0)
+        .client_id("test-client-id")
+        .client_secret("test-client-secret")
+        .build()
+        .expect("client builds");
+    let result: Result<(), Error> = async {
+        let _ = client.planets().list().send().await?;
+        Ok(())
+    }
+    .await;
+    assert_eq!(result.as_ref().err().and_then(Error::status), Some(401), "{result:?}");
+    assert_eq!(
+        mock.requests().len(),
+        4,
+        "a call refreshes a rejected token at most once"
+    );
+}
+
+/// A static token is the caller's, so the client has nothing to replace it
+/// with: its 401 goes straight back and the token endpoint is never dialed.
+#[tokio::test]
+async fn oauth_never_refreshes_a_static_token() {
+    let mock = MockTransport::new();
+    mock.enqueue(401, "{}");
+    let client = Galaxy::builder()
+        .base_url("https://mock.invalid")
+        .transport(mock.clone())
+        .sleeper(InstantSleep)
+        .max_retries(0)
+        .client_id("test-client-id")
+        .client_secret("test-client-secret")
+        .access_token("static-token")
+        .build()
+        .expect("client builds");
+    let result: Result<(), Error> = async {
+        let _ = client.planets().list().send().await?;
+        Ok(())
+    }
+    .await;
+    assert_eq!(result.as_ref().err().and_then(Error::status), Some(401), "{result:?}");
+    let recorded = mock.requests();
+    assert_eq!(recorded.len(), 1, "a static token must not be retried");
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|request| request.uri.to_string().contains("/oauth/token"))
+            .count(),
+        0,
+        "a static token must never reach the token endpoint"
+    );
+}
+
+/// Two calls refused the same token share one replacement: the first drops
+/// it, and the second, finding a newer token cached, leaves that one alone
+/// rather than throwing it away and fetching a third.
+#[tokio::test]
+async fn oauth_concurrent_rejections_fetch_one_replacement() {
+    /// Issues `token-1`, `token-2`, … and refuses `token-1` at the API. Each
+    /// answer yields first so the two calls interleave, and the second API
+    /// request answers last, after the first call has stored its
+    /// replacement: the late 401 must leave that replacement in place.
+    #[derive(Debug, Clone, Default)]
+    struct RotatingTransport {
+        issued: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        api_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Transport for RotatingTransport {
+        fn execute(
+            &self,
+            request: ::http::Request<SdkBody>,
+        ) -> BoxFuture<'_, Result<::http::Response<SdkBody>, TransportError>> {
+            let mut polls = 1;
+            let (status, body) = if request.uri().path().contains("/oauth/token") {
+                let issued = self.issued.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                (200, format!(r#"{{"access_token":"token-{issued}","expires_in":3600}}"#))
+            } else {
+                if self.api_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                    polls = 16;
+                }
+                if request
+                    .headers()
+                    .get(::http::header::AUTHORIZATION)
+                    .is_some_and(|value| value == "Bearer token-1")
+                {
+                    (401, "{}".to_string())
+                } else {
+                    (200, "{}".to_string())
+                }
+            };
+            let response = ::http::Response::builder()
+                .status(status)
+                .header(::http::header::CONTENT_TYPE, "application/json")
+                .body(SdkBody::from_bytes(body))
+                .expect("statically valid response parts must build");
+            Box::pin(async move {
+                Yield(polls).await;
+                Ok(response)
+            })
+        }
+    }
+
+    /// Returns `Pending` the given number of times, waking itself, then resolves.
+    struct Yield(u32);
+
+    impl std::future::Future for Yield {
+        type Output = ();
+
+        fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+            if self.0 == 0 {
+                return std::task::Poll::Ready(());
+            }
+            self.0 -= 1;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    }
+
+    /// One call of the operation under test.
+    async fn call(client: &Galaxy) -> Result<(), Error> {
+        let _ = client.planets().list().send().await?;
+        Ok(())
+    }
+
+    let transport = RotatingTransport::default();
+    let client = Galaxy::builder()
+        .base_url("https://mock.invalid")
+        .transport(transport.clone())
+        .max_retries(0)
+        .client_id("test-client-id")
+        .client_secret("test-client-secret")
+        .build()
+        .expect("client builds");
+    let (first, second) = futures_util::future::join(call(&client), call(&client)).await;
+    assert!(first.is_ok(), "first call failed: {first:?}");
+    assert!(second.is_ok(), "second call failed: {second:?}");
+    assert_eq!(
+        transport.issued.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "two calls refused the same token must share one replacement"
+    );
+}
+
 /// The exchange asks for exactly the scopes the caller configured.
 ///
 /// The default is every scope the API description documents; a client

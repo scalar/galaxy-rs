@@ -10,7 +10,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-scalar-galaxy = "0.5.0" # x-release-please-version
+scalar-galaxy = "0.6.0" # x-release-please-version
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -88,10 +88,16 @@ Credentials can be set on the builder or read from the environment by
 With the client id and secret set, the client performs the OAuth 2.0
 client-credentials exchange itself: it fetches an access token on the first
 request, caches it until shortly before it expires, refreshes it as needed,
-and never lets concurrent requests stampede the token endpoint. Token
-requests go through the configured transport, so a custom transport (or
-`MockTransport` in tests) sees them like any other request. Setting
-`access_token` explicitly skips the exchange entirely.
+and never lets concurrent requests stampede the token endpoint. When the API
+answers an operation request with 401, the client drops that token, fetches a
+new one, and sends the request once more; a request whose body is a one-shot
+stream returns the 401 instead, since it cannot be sent twice, and so does a
+401 reached through a redirect that changed the origin or the method (WebSocket
+handshakes and signed-URL fetches are not retried either). Token requests go
+through the configured transport, so a custom transport (or `MockTransport`
+in tests) sees them like any other request. Setting
+`access_token` explicitly skips the exchange entirely, and a
+static token is never refreshed.
 
 The exchange requests every scope this API documents
 (`read:account write:planets read:planets`) by default. A client granted only a subset
@@ -144,6 +150,24 @@ above), and `Other` for any other status. It is non-exhaustive, so a match
 on it needs a `_` arm. `Error::status()` returns the status of an API failure
 and `None` for every other kind of error.
 
+## Raw responses
+
+A request builder that sends one request and decodes its body also offers
+`send_with_response()`. It returns a [`client::Response`] with the decoded
+`data` and the response `status`, `headers`, and server-assigned
+`request_id`, the same fields an `ApiError` carries when the request fails:
+
+```rust,ignore
+let response = client.planets().list().send_with_response().await?;
+println!("status {}", response.status);
+if let Some(remaining) = response.headers.get("x-ratelimit-remaining") {
+    println!("requests remaining: {remaining:?}");
+}
+let data = response.data;
+```
+
+`send()` makes the same request and returns only `data`.
+
 ## Bring your own HTTP client
 
 Every request flows through the `transport::Transport` trait — one
@@ -190,6 +214,8 @@ A complete hyper-backed transport ships
 in [`examples/byo_transport_hyper.rs`](./examples/byo_transport_hyper.rs).
 Retries, deadlines, auth, and decoding stay in the SDK runtime, so a custom
 transport only moves one request and classifies its failures.
+It must return a 3xx response as is rather than follow it: the SDK follows
+redirects itself, dropping credentials when one leaves the origin.
 
 ## Testing with MockTransport
 

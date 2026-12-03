@@ -31,7 +31,6 @@ const CREDENTIAL_PLACEMENT: crate::http::CredentialPlacement = crate::http::Cred
     headers: &["x-api-key"],
     query: &["api_key"],
 };
-const IDEMPOTENCY_HEADER: &str = "Idempotency-Key";
 
 /// A named API environment with a preset base URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -193,13 +192,52 @@ struct Inner {
 }
 
 /// Per-request policy overrides set by operation builders (`.timeout()`,
-/// `.max_retries()`); unset fields fall back to the client-level defaults.
-#[derive(Clone, Copy, Default)]
+/// `.max_retries()`, `.extra_header()`, …); unset fields fall back to the
+/// client-level defaults.
+#[derive(Clone, Default)]
 pub(crate) struct RequestOverrides {
     /// Deadline override for this request only.
     pub(crate) timeout: Option<Duration>,
     /// Retry-count override for this request only.
     pub(crate) max_retries: Option<u32>,
+    /// Headers sent last, after the defaults, the operation's own headers and
+    /// the credentials, each name replacing every value it had (`.extra_header()`).
+    pub(crate) extra_headers: Vec<(String, String)>,
+    /// Query pairs appended after the operation's own (`.extra_query()`).
+    pub(crate) extra_query: Vec<(String, String)>,
+    /// Fields set on the JSON or form object body, each replacing the body's
+    /// field of the same name (`.extra_body()`).
+    pub(crate) extra_body: Vec<(String, serde_json::Value)>,
+}
+
+/// A decoded response together with the HTTP status and headers it arrived
+/// with, returned by `.send_with_response()` on a request builder.
+///
+/// The field names match a page of results and
+/// [`ApiError`](crate::error::ApiError), so the status and headers read the
+/// same on a success and on a failure.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct Response<T> {
+    /// The HTTP status of the response.
+    pub status: u16,
+    /// The full response header map.
+    pub headers: http::HeaderMap,
+    /// The server-assigned request id, when the response carried one.
+    pub request_id: Option<String>,
+    /// The decoded response body, as `send()` would have returned it.
+    pub data: T,
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for Response<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("headers", &crate::error::RedactedHeaders(&self.headers))
+            .field("request_id", &self.request_id)
+            .field("data", &self.data)
+            .finish()
+    }
 }
 
 /// How a request body is serialized onto the wire.
@@ -306,19 +344,43 @@ impl Galaxy {
         }
     }
 
+    /// Drops a provider-fetched token the API answered with 401 and returns its
+    /// replacement.
+    ///
+    /// The provider clears its cache only while it still holds `rejected`, so
+    /// concurrent requests refused the same token share one new token instead of
+    /// each fetching (and discarding) another. `None` means there is nothing
+    /// better to retry with — the exchange failed, or handed back the token that
+    /// was just refused — and the caller returns the 401 it already has. The 401
+    /// is the API's answer to the request, so it stays the result; a failed
+    /// exchange is recorded through the redacting trace instead of being lost.
+    async fn refresh_rejected_oauth_token(&self, rejected: &str) -> Option<String> {
+        let provider = self.inner.oauth.as_ref()?;
+        provider.invalidate(rejected);
+        match self.oauth_access_token().await {
+            Ok(Some(fresh)) if fresh != rejected => Some(fresh),
+            Ok(_) => None,
+            Err(error) => {
+                crate::http::trace_oauth_refresh_failed(&error);
+                None
+            }
+        }
+    }
+
     /// The bound on reading a buffered response body.
     ///
     /// A caller-set timeout (per request, then client-wide) always applies. The
     /// default additionally covers small bodies (`small`), but never a binary
     /// download, which is legitimately large and slow.
-    fn body_deadline(&self, overrides: RequestOverrides, small: bool) -> Option<Duration> {
+    fn body_deadline(&self, overrides: &RequestOverrides, small: bool) -> Option<Duration> {
         overrides
             .timeout
             .or(self.inner.deadline)
             .or_else(|| small.then_some(DEFAULT_TIMEOUT))
     }
 
-    /// Builds, authenticates, and sends a request, decoding a JSON response.
+    /// Builds, authenticates, and sends a request, decoding a JSON response
+    /// along with its status and headers.
     pub(crate) async fn send<T: DeserializeOwned, B: Serialize>(
         &self,
         method: Method,
@@ -328,7 +390,7 @@ impl Galaxy {
         body: Option<&B>,
         apply_auth: bool,
         overrides: RequestOverrides,
-    ) -> Result<T, Error> {
+    ) -> Result<Response<T>, Error> {
         let response = self
             .dispatch(
                 method,
@@ -337,15 +399,15 @@ impl Galaxy {
                 headers,
                 body,
                 apply_auth,
-                overrides,
+                &overrides,
                 ContentEncoding::Json,
             )
             .await?;
-        let read_deadline = self.body_deadline(overrides, true);
+        let read_deadline = self.body_deadline(&overrides, true);
         crate::http::read_with_deadline(
             &*self.inner.sleep,
             read_deadline,
-            crate::http::decode_json(response, self.inner.max_response_size),
+            crate::http::decode_json_response(response, self.inner.max_response_size),
         )
         .await
     }
@@ -360,7 +422,7 @@ impl Galaxy {
         body: Option<&B>,
         apply_auth: bool,
         overrides: RequestOverrides,
-    ) -> Result<(), Error> {
+    ) -> Result<Response<()>, Error> {
         let response = self
             .dispatch(
                 method,
@@ -369,15 +431,15 @@ impl Galaxy {
                 headers,
                 body,
                 apply_auth,
-                overrides,
+                &overrides,
                 ContentEncoding::Json,
             )
             .await?;
-        let read_deadline = self.body_deadline(overrides, true);
+        let read_deadline = self.body_deadline(&overrides, true);
         crate::http::read_with_deadline(
             &*self.inner.sleep,
             read_deadline,
-            crate::http::decode_empty(response, self.inner.max_response_size),
+            crate::http::decode_empty_response(response, self.inner.max_response_size),
         )
         .await
     }
@@ -405,7 +467,7 @@ impl Galaxy {
             headers,
             None::<&serde_json::Value>,
             apply_auth,
-            overrides,
+            &overrides,
             ContentEncoding::Multipart(parts),
         )
         .await
@@ -422,15 +484,15 @@ impl Galaxy {
         parts: Vec<crate::transport::multipart::Part>,
         apply_auth: bool,
         overrides: RequestOverrides,
-    ) -> Result<T, Error> {
+    ) -> Result<Response<T>, Error> {
         let response = self
-            .send_multipart_raw(method, path, query, headers, parts, apply_auth, overrides)
+            .send_multipart_raw(method, path, query, headers, parts, apply_auth, overrides.clone())
             .await?;
-        let read_deadline = self.body_deadline(overrides, true);
+        let read_deadline = self.body_deadline(&overrides, true);
         crate::http::read_with_deadline(
             &*self.inner.sleep,
             read_deadline,
-            crate::http::decode_json(response, self.inner.max_response_size),
+            crate::http::decode_json_response(response, self.inner.max_response_size),
         )
         .await
     }
@@ -446,15 +508,15 @@ impl Galaxy {
         parts: Vec<crate::transport::multipart::Part>,
         apply_auth: bool,
         overrides: RequestOverrides,
-    ) -> Result<(), Error> {
+    ) -> Result<Response<()>, Error> {
         let response = self
-            .send_multipart_raw(method, path, query, headers, parts, apply_auth, overrides)
+            .send_multipart_raw(method, path, query, headers, parts, apply_auth, overrides.clone())
             .await?;
-        let read_deadline = self.body_deadline(overrides, true);
+        let read_deadline = self.body_deadline(&overrides, true);
         crate::http::read_with_deadline(
             &*self.inner.sleep,
             read_deadline,
-            crate::http::decode_empty(response, self.inner.max_response_size),
+            crate::http::decode_empty_response(response, self.inner.max_response_size),
         )
         .await
     }
@@ -470,15 +532,15 @@ impl Galaxy {
         parts: Vec<crate::transport::multipart::Part>,
         apply_auth: bool,
         overrides: RequestOverrides,
-    ) -> Result<bytes::Bytes, Error> {
+    ) -> Result<Response<bytes::Bytes>, Error> {
         let response = self
-            .send_multipart_raw(method, path, query, headers, parts, apply_auth, overrides)
+            .send_multipart_raw(method, path, query, headers, parts, apply_auth, overrides.clone())
             .await?;
-        let read_deadline = self.body_deadline(overrides, false);
+        let read_deadline = self.body_deadline(&overrides, false);
         crate::http::read_with_deadline(
             &*self.inner.sleep,
             read_deadline,
-            crate::http::decode_bytes(response, self.inner.max_response_size),
+            crate::http::decode_bytes_response(response, self.inner.max_response_size),
         )
         .await
     }
@@ -501,7 +563,7 @@ impl Galaxy {
             headers,
             body,
             apply_auth,
-            overrides,
+            &overrides,
             ContentEncoding::Json,
         )
         .await
@@ -516,7 +578,7 @@ impl Galaxy {
         headers: &[(String, String)],
         body: Option<&B>,
         apply_auth: bool,
-        overrides: RequestOverrides,
+        overrides: &RequestOverrides,
         content: ContentEncoding,
     ) -> Result<http::Response<SdkBody>, Error> {
         let mut url = if path.starts_with("http://") || path.starts_with("https://") {
@@ -528,11 +590,13 @@ impl Galaxy {
                 .map_err(|error| Error::Config(error.to_string()))?
         };
         ensure_same_origin(&self.inner.base_url, &url)?;
-        if !query.is_empty() {
+        if !query.is_empty() || !overrides.extra_query.is_empty() {
             // Query pairs go through the url crate's form_urlencoded serializer,
-            // which percent-encodes each name and value.
+            // which percent-encodes each name and value. The caller's extra pairs
+            // follow the operation's own, so a server reading the last value of a
+            // repeated name sees the per-call one.
             let mut pairs = url.query_pairs_mut();
-            for (name, value) in query {
+            for (name, value) in query.iter().chain(&overrides.extra_query) {
                 pairs.append_pair(name, value);
             }
         }
@@ -548,6 +612,7 @@ impl Galaxy {
             }
             header_map.append(parsed, header_value(name, value)?);
         }
+        let extra_headers = extra_header_map(&overrides.extra_headers)?;
         // The SDK user agent rides as a plain header so every transport sends it
         // (including BYO ones). Checked after per-request headers land so a
         // default-header or per-request User-Agent overrides it — the wire never
@@ -567,9 +632,6 @@ impl Galaxy {
         if !header_map.contains_key(http::header::ACCEPT) {
             header_map.insert(http::header::ACCEPT, JSON_ACCEPT);
         }
-        let keyed = headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case(IDEMPOTENCY_HEADER));
         // An explicit timeout applies to every request, but the *default*
         // deadline must not kill a file upload, which can be arbitrarily large.
         // The encoding tag decides, never content sniffing.
@@ -582,6 +644,7 @@ impl Galaxy {
         match content {
             #[cfg(feature = "multipart")]
             ContentEncoding::Multipart(parts) => {
+                reject_extra_body(&overrides.extra_body)?;
                 let (content_type, encoded) = crate::transport::multipart::encode(parts);
                 header_map.insert(http::header::CONTENT_TYPE, header_value("content-type", &content_type)?);
                 request_body = encoded;
@@ -593,11 +656,34 @@ impl Galaxy {
                     header_map
                         .entry(http::header::CONTENT_TYPE)
                         .or_insert(http::HeaderValue::from_static("application/json"));
-                    request_body = SdkBody::from_bytes(serde_json::to_vec(body)?);
+                    request_body = SdkBody::from_bytes(if overrides.extra_body.is_empty() {
+                        serde_json::to_vec(body)?
+                    } else {
+                        let mut value = serde_json::to_value(body)?;
+                        merge_extra_body(&mut value, &overrides.extra_body)?;
+                        serde_json::to_vec(&value)?
+                    });
+                } else if let Some(value) = bodyless_extra_body(&method, &overrides.extra_body)? {
+                    header_map
+                        .entry(http::header::CONTENT_TYPE)
+                        .or_insert(http::HeaderValue::from_static("application/json"));
+                    request_body = SdkBody::from_bytes(serde_json::to_vec(&value)?);
                 }
             }
         }
-        if apply_auth {
+        // The request as it stood before credentials, kept only when a
+        // provider-fetched token may be applied: a 401 to that token is retried
+        // once with a fresh one, applied to these copies rather than on top of
+        // the rejected credential. A public route never applies the token, so it
+        // skips the copies, and so does a call that replaced `Authorization` with an
+        // extra header: the server never saw the token, so refreshing it would
+        // only evict a good one from the shared cache and resend the caller's.
+        let unauthenticated = (apply_auth
+            && self.inner.oauth.is_some()
+            && self.inner.auth.access_token.is_none()
+            && !extra_headers.contains_key(http::header::AUTHORIZATION))
+        .then(|| (header_map.clone(), url.clone()));
+        let oauth_token = if apply_auth {
             // Only a request whose winning credential group applies the OAuth
             // bearer pays for a token exchange; one that another configured
             // alternative satisfies never dials the token endpoint at all.
@@ -621,9 +707,16 @@ impl Galaxy {
             self.inner
                 .auth
                 .apply(&mut header_map, &mut url, oauth_token.as_deref())?;
-        }
+            oauth_token
+        } else {
+            None
+        };
+        lay_extra_headers(&mut header_map, &extra_headers);
+        // Only a body the retry layer could replay can be sent a second time; a
+        // one-shot stream leaves this `None` and its 401 goes back to the caller.
+        let retry_body = oauth_token.as_ref().and_then(|_| request_body.try_replay());
         let mut request = http::Request::new(request_body);
-        *request.method_mut() = method;
+        *request.method_mut() = method.clone();
         *request.uri_mut() = url
             .as_str()
             .parse::<http::Uri>()
@@ -641,13 +734,52 @@ impl Galaxy {
             .timeout
             .or(self.inner.deadline)
             .or_else(|| (default_deadline_eligible && request.body().as_bytes().is_some()).then_some(DEFAULT_TIMEOUT));
-        crate::http::send_following_redirects(
+        let response = crate::http::send_following_redirects(
             &*self.inner.transport,
             &*self.inner.sleep,
             request,
             max_retries,
             deadline,
-            keyed,
+            CREDENTIAL_PLACEMENT,
+        )
+        .await?;
+        // A 401 to the token the provider fetched means the API no longer accepts
+        // it (revoked, rotated, or expired early). Drop it, fetch a replacement,
+        // and send the request once more; whatever that attempt returns is final.
+        let (Some(rejected), Some((mut header_map, mut url)), Some(body)) = (oauth_token, unauthenticated, retry_body)
+        else {
+            return Ok(response);
+        };
+        // A 401 behind a redirect that left the origin never saw the token, and
+        // one behind a method rewrite (a 303 after a POST) follows a request the
+        // server may already have processed, so either is returned as is.
+        if response.status() != http::StatusCode::UNAUTHORIZED
+            || response
+                .extensions()
+                .get::<crate::http::RedirectChangedRequest>()
+                .is_some()
+        {
+            return Ok(response);
+        }
+        let Some(fresh) = self.refresh_rejected_oauth_token(&rejected).await else {
+            return Ok(response);
+        };
+        drop(response);
+        self.inner.auth.apply(&mut header_map, &mut url, Some(fresh.as_str()))?;
+        lay_extra_headers(&mut header_map, &extra_headers);
+        let mut retry = http::Request::new(body);
+        *retry.method_mut() = method;
+        *retry.uri_mut() = url
+            .as_str()
+            .parse::<http::Uri>()
+            .map_err(|error| Error::Config(error.to_string()))?;
+        *retry.headers_mut() = header_map;
+        crate::http::send_following_redirects(
+            &*self.inner.transport,
+            &*self.inner.sleep,
+            retry,
+            max_retries,
+            deadline,
             CREDENTIAL_PLACEMENT,
         )
         .await
@@ -737,9 +869,14 @@ impl GalaxyBuilder {
     /// therefore reach roughly `(2 + max_retries) × timeout`, plus backoff
     /// between attempts.
     ///
-    /// A body-read timeout is never retried: the request already reached
-    /// the server and may not be idempotent, so it fails straight through
-    /// as a transport timeout — unlike a stalled header phase, which still
+    /// A 401 to a provider-fetched OAuth token adds one token exchange and
+    /// a second send with its own `(1 + max_retries)` attempts, so such a
+    /// call can reach roughly `(3 + 2 × max_retries) × timeout` plus the
+    /// exchange.
+    ///
+    /// A body-read timeout is never retried: the server has already
+    /// answered, so it fails straight through as a transport timeout —
+    /// unlike a stalled header phase, which still
     /// gets `max_retries` attempts. A stalled *error* body is cut off the
     /// same way, surfacing as that transport timeout instead of the
     /// status-carrying API error its headers announced.
@@ -1047,6 +1184,77 @@ fn header_name(name: &str) -> Result<http::header::HeaderName, Error> {
 /// value itself, which may be sensitive (idempotency keys, caller headers).
 fn header_value(name: &str, value: &str) -> Result<http::HeaderValue, Error> {
     http::HeaderValue::from_str(value).map_err(|_| Error::Config(format!("invalid value for header {name:?}")))
+}
+
+/// Parses a call's `.extra_header()` values, every value of a repeated name
+/// kept. Done before credentials are applied, so an invalid one fails the call
+/// before anything is sent, a token exchange included.
+fn extra_header_map(extra: &[(String, String)]) -> Result<http::HeaderMap, Error> {
+    let mut parsed = http::HeaderMap::new();
+    for (name, value) in extra {
+        parsed.append(header_name(name)?, header_value(name, value)?);
+    }
+    Ok(parsed)
+}
+
+/// Puts a call's parsed extra headers on a request, after every other header:
+/// each name replaces every value the request already carried under it (a
+/// default, an operation header, a credential), and all its extra values go.
+fn lay_extra_headers(header_map: &mut http::HeaderMap, extra: &http::HeaderMap) {
+    for name in extra.keys() {
+        header_map.remove(name);
+        for value in extra.get_all(name) {
+            header_map.append(name.clone(), value.clone());
+        }
+    }
+}
+
+/// The error for `.extra_body()` fields a request's body cannot take.
+fn extra_body_error() -> Error {
+    Error::Config(
+        "extra_body needs a JSON object request body, or no body on a request that is not a GET or HEAD".to_string(),
+    )
+}
+
+/// Sets a call's `.extra_body()` fields on `body`, each replacing the field of
+/// the same name. A body that is not a JSON object (an array, a string) has no
+/// fields to add, so it fails rather than dropping them.
+fn merge_extra_body(body: &mut serde_json::Value, extra: &[(String, serde_json::Value)]) -> Result<(), Error> {
+    if extra.is_empty() {
+        return Ok(());
+    }
+    let object = body.as_object_mut().ok_or_else(extra_body_error)?;
+    for (name, value) in extra {
+        object.insert(name.clone(), value.clone());
+    }
+    Ok(())
+}
+
+/// The body a request without one of its own sends its `.extra_body()` fields
+/// as: an object of just those fields, or `None` when there are none. A GET or
+/// HEAD carries no body, so extra fields on one fail instead.
+fn bodyless_extra_body(
+    method: &Method,
+    extra: &[(String, serde_json::Value)],
+) -> Result<Option<serde_json::Value>, Error> {
+    if extra.is_empty() {
+        return Ok(None);
+    }
+    if *method == Method::GET || *method == Method::HEAD {
+        return Err(extra_body_error());
+    }
+    Ok(Some(serde_json::Value::Object(extra.iter().cloned().collect())))
+}
+
+/// Refuses `.extra_body()` fields on a multipart or raw-bytes body, which has
+/// no JSON object to add them to.
+#[allow(dead_code)]
+fn reject_extra_body(extra: &[(String, serde_json::Value)]) -> Result<(), Error> {
+    if extra.is_empty() {
+        Ok(())
+    } else {
+        Err(extra_body_error())
+    }
 }
 
 /// Builds a header value from a credential, marking it sensitive so a
