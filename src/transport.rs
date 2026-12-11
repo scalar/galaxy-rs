@@ -64,11 +64,10 @@ pub use crate::transport_reqwest::ReqwestTransport;
 /// `execute` resolves to a [`TransportError`] when the request could not be
 /// completed at the transport level (connection, TLS, timeout, protocol). The
 /// [`TransportErrorKind`] classification is **load-bearing for retry
-/// semantics**: the retry layer replays [`TransportErrorKind::Connect`]
-/// failures for any method (the request never reached the server) and
-/// [`TransportErrorKind::Timeout`] failures only for idempotent requests. A
-/// transport that lumps everything into [`TransportErrorKind::Other`] still
-/// works, but loses connect-level retries.
+/// semantics**: the retry layer replays [`TransportErrorKind::Connect`] and
+/// [`TransportErrorKind::Timeout`] failures for any method. A transport that
+/// lumps everything into [`TransportErrorKind::Other`] still works, but loses
+/// those retries.
 ///
 /// # Examples
 ///
@@ -443,11 +442,10 @@ pub struct TransportError {
 
 /// Classification of a [`TransportError`], consulted by the retry layer.
 ///
-/// Retry semantics per kind: `Connect` failures never reached the server and
-/// are replayed for any method; `Timeout` failures may have been processed and
-/// are replayed only for idempotent requests; `Body`, `Protocol`, and `Other`
-/// are not retried. Custom transports should classify as precisely as they
-/// can — mapping everything to `Other` forfeits connect-level retries.
+/// Retry semantics per kind: `Connect` and `Timeout` failures are replayed for
+/// any method; `Body`, `Protocol`, and `Other` are not retried. Custom
+/// transports should classify as precisely as they can — mapping everything to
+/// `Other` forfeits those retries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TransportErrorKind {
@@ -501,13 +499,13 @@ impl TransportError {
     }
 
     /// Whether this is a [`TransportErrorKind::Connect`] failure (the request
-    /// never reached the server, so it is safe to retry for any method).
+    /// never reached the server).
     pub fn is_connect(&self) -> bool {
         self.kind == TransportErrorKind::Connect
     }
 
     /// Whether this is a [`TransportErrorKind::Timeout`] failure (the server
-    /// may have processed the request, so only idempotent requests retry).
+    /// may have processed the request).
     pub fn is_timeout(&self) -> bool {
         self.kind == TransportErrorKind::Timeout
     }
