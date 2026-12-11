@@ -207,21 +207,57 @@ fn classify(error: reqwest::Error) -> TransportError {
     TransportError::new(kind, redact_url(error))
 }
 
-/// Strips the query string and any userinfo from the URL a [`reqwest::Error`]
-/// carries.
+/// Masks the credentials in the URL a [`reqwest::Error`] carries, by the
+/// printed-URL rule ([`crate::error::redact_printed`]).
 ///
 /// API keys commonly ride query parameters, a base URL can carry
 /// `user:password@`, and `reqwest::Error` includes its URL in `Display`;
-/// redacting both before the error is wrapped means no `Display`/`Debug` of
-/// the source can leak credentials, while the host and path survive for
-/// debuggability.
+/// masking both before the error is wrapped means no `Display`/`Debug` of the
+/// source can leak credentials, while the host, path and the other query
+/// parameters survive for debuggability. The error is the SDK's own, never a
+/// URL handed to the caller.
 #[cfg(feature = "reqwest")]
 fn redact_url(mut error: reqwest::Error) -> reqwest::Error {
     if let Some(url) = error.url_mut() {
-        url.set_query(None);
-        // Both fail only for a URL that cannot have userinfo, which then has none to strip.
-        let _ = url.set_username("");
-        let _ = url.set_password(None);
+        match reqwest::Url::parse(&crate::error::redact_printed(url.as_str())) {
+            Ok(masked) => *url = masked,
+            // The masked text usually parses (`***` is valid in a userinfo and a
+            // query value), but not always: an `@` in the path followed by `:`
+            // (`/users/@me:undelete`) masks to a port that does not parse. Then
+            // the query and userinfo go entirely.
+            Err(_) => {
+                url.set_query(None);
+                url.set_fragment(None);
+                // Both fail only for a URL that cannot have userinfo, which then has none to strip.
+                let _ = url.set_username("");
+                let _ = url.set_password(None);
+            }
+        }
     }
     error
+}
+
+#[cfg(all(test, feature = "reqwest"))]
+mod tests {
+    #[tokio::test]
+    async fn a_wrapped_reqwest_error_prints_its_url_masked() {
+        // Nothing listens on port 1, and no proxy may answer for it instead; the
+        // timeout keeps a host that drops the packets from hanging the test, and
+        // a timeout's error carries the URL too. A userinfo never reaches the
+        // error: reqwest moves it into a Basic header before sending.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .expect("a plain client builds");
+        let error = client
+            .get("http://127.0.0.1:1/x?api_key=k&page=2")
+            .send()
+            .await
+            .expect_err("nothing listens on port 1");
+        let rendered = super::redact_url(error).to_string();
+        // The other parameters stay; the credential does not.
+        assert!(rendered.contains("127.0.0.1:1/x?api_key=***&page=2"), "{rendered}");
+        assert!(!rendered.contains("api_key=k"), "{rendered}");
+    }
 }

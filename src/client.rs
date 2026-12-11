@@ -18,8 +18,9 @@ const DEFAULT_MAX_RETRIES: u32 = 2;
 // default the caller never chose must not kill a streaming upload of
 // unknown size — nor a multipart form, which buffers file parts of
 // unbounded size. In `body_deadline` it bounds reading a buffered response
-// body, but only one small by construction, never a binary download. It
-// also bounds a WebSocket handshake and a streaming error body.
+// body, but only one small by construction (every error body is), never a
+// binary download's own body. It also bounds a WebSocket handshake and
+// opening a stream.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 const USER_AGENT: &str = concat!("Galaxy/Rust ", env!("CARGO_PKG_VERSION"));
 // Default `Accept` for the JSON APIs that make up almost every operation.
@@ -229,6 +230,19 @@ pub struct Response<T> {
     pub data: T,
 }
 
+impl<T> Response<Box<T>> {
+    /// Moves the decoded value out of its box, keeping the status, headers and request id.
+    #[allow(dead_code)]
+    pub(crate) fn unbox(self) -> Response<T> {
+        Response {
+            status: self.status,
+            headers: self.headers,
+            request_id: self.request_id,
+            data: *self.data,
+        }
+    }
+}
+
 impl<T: std::fmt::Debug> std::fmt::Debug for Response<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Response")
@@ -310,7 +324,7 @@ impl Galaxy {
 impl std::fmt::Debug for Galaxy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Galaxy")
-            .field("base_url", &crate::error::redact_url(self.inner.base_url.as_str()))
+            .field("base_url", &crate::error::redact_printed(self.inner.base_url.as_str()))
             .field("max_retries", &self.inner.max_retries)
             .field("timeout", &self.inner.deadline)
             .finish_non_exhaustive()
@@ -370,13 +384,27 @@ impl Galaxy {
     /// The bound on reading a buffered response body.
     ///
     /// A caller-set timeout (per request, then client-wide) always applies. The
-    /// default additionally covers small bodies (`small`), but never a binary
-    /// download, which is legitimately large and slow.
+    /// default additionally covers small bodies (`small`), every error body
+    /// among them, but never a binary download's own body, which is
+    /// legitimately large and slow.
     fn body_deadline(&self, overrides: &RequestOverrides, small: bool) -> Option<Duration> {
         overrides
             .timeout
             .or(self.inner.deadline)
             .or_else(|| small.then_some(DEFAULT_TIMEOUT))
+    }
+
+    /// The bounds for one buffered read: the success body takes `body_deadline`
+    /// with `small`, and the error body, small by construction, always takes it
+    /// with `small` set.
+    fn body_deadlines(&self, overrides: &RequestOverrides, small: bool) -> crate::http::BodyDeadlines<'_> {
+        let error = self.body_deadline(overrides, true);
+        let success = if small {
+            error
+        } else {
+            self.body_deadline(overrides, false)
+        };
+        crate::http::BodyDeadlines::new(&*self.inner.sleep, success, error)
     }
 
     /// Builds, authenticates, and sends a request, decoding a JSON response
@@ -403,11 +431,10 @@ impl Galaxy {
                 ContentEncoding::Json,
             )
             .await?;
-        let read_deadline = self.body_deadline(&overrides, true);
-        crate::http::read_with_deadline(
-            &*self.inner.sleep,
-            read_deadline,
-            crate::http::decode_json_response(response, self.inner.max_response_size),
+        crate::http::decode_json_response(
+            response,
+            self.inner.max_response_size,
+            self.body_deadlines(&overrides, true),
         )
         .await
     }
@@ -435,11 +462,10 @@ impl Galaxy {
                 ContentEncoding::Json,
             )
             .await?;
-        let read_deadline = self.body_deadline(&overrides, true);
-        crate::http::read_with_deadline(
-            &*self.inner.sleep,
-            read_deadline,
-            crate::http::decode_empty_response(response, self.inner.max_response_size),
+        crate::http::decode_empty_response(
+            response,
+            self.inner.max_response_size,
+            self.body_deadlines(&overrides, true),
         )
         .await
     }
@@ -488,11 +514,10 @@ impl Galaxy {
         let response = self
             .send_multipart_raw(method, path, query, headers, parts, apply_auth, overrides.clone())
             .await?;
-        let read_deadline = self.body_deadline(&overrides, true);
-        crate::http::read_with_deadline(
-            &*self.inner.sleep,
-            read_deadline,
-            crate::http::decode_json_response(response, self.inner.max_response_size),
+        crate::http::decode_json_response(
+            response,
+            self.inner.max_response_size,
+            self.body_deadlines(&overrides, true),
         )
         .await
     }
@@ -512,11 +537,10 @@ impl Galaxy {
         let response = self
             .send_multipart_raw(method, path, query, headers, parts, apply_auth, overrides.clone())
             .await?;
-        let read_deadline = self.body_deadline(&overrides, true);
-        crate::http::read_with_deadline(
-            &*self.inner.sleep,
-            read_deadline,
-            crate::http::decode_empty_response(response, self.inner.max_response_size),
+        crate::http::decode_empty_response(
+            response,
+            self.inner.max_response_size,
+            self.body_deadlines(&overrides, true),
         )
         .await
     }
@@ -536,11 +560,10 @@ impl Galaxy {
         let response = self
             .send_multipart_raw(method, path, query, headers, parts, apply_auth, overrides.clone())
             .await?;
-        let read_deadline = self.body_deadline(&overrides, false);
-        crate::http::read_with_deadline(
-            &*self.inner.sleep,
-            read_deadline,
-            crate::http::decode_bytes_response(response, self.inner.max_response_size),
+        crate::http::decode_bytes_response(
+            response,
+            self.inner.max_response_size,
+            self.body_deadlines(&overrides, false),
         )
         .await
     }
@@ -877,9 +900,10 @@ impl GalaxyBuilder {
     /// A body-read timeout is never retried: the server has already
     /// answered, so it fails straight through as a transport timeout —
     /// unlike a stalled header phase, which still
-    /// gets `max_retries` attempts. A stalled *error* body is cut off the
-    /// same way, surfacing as that transport timeout instead of the
-    /// status-carrying API error its headers announced.
+    /// gets `max_retries` attempts. A buffered, streaming or download
+    /// response's stalled *error* body is cut off too, but still answers
+    /// with the status-carrying API error its headers announced, holding
+    /// the bytes that arrived with `truncated` set.
     ///
     /// Streamed response bodies (SSE, WebSocket) are never deadline-killed:
     /// they are framed incrementally and never take the buffered read path.
@@ -888,8 +912,10 @@ impl GalaxyBuilder {
     /// construction — requests with buffered non-multipart bodies (a
     /// streaming upload of unknown size gets no default deadline, and
     /// neither does a multipart form, whose file parts can be arbitrarily
-    /// large) and JSON, no-content, or pagination-page response bodies. A
-    /// binary download never gets the default. An explicit timeout — set
+    /// large) and JSON, no-content, or pagination-page response bodies, and
+    /// every error body. A binary download's own body never gets the
+    /// default.
+    /// An explicit timeout — set
     /// here or per request via `.timeout()` on an operation builder —
     /// covers all of them, downloads included, so give a download-heavy
     /// operation its own per-request timeout when a client-wide one is too
@@ -1131,7 +1157,7 @@ impl GalaxyBuilder {
 impl std::fmt::Debug for GalaxyBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GalaxyBuilder")
-            .field("base_url", &self.base_url.as_deref().map(crate::error::redact_url))
+            .field("base_url", &self.base_url.as_deref().map(crate::error::redact_printed))
             .field("environment", &self.environment)
             .field("timeout", &self.timeout)
             .field("max_retries", &self.max_retries)

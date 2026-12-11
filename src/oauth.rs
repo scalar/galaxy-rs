@@ -104,7 +104,8 @@ pub(crate) struct TokenProvider {
 impl std::fmt::Debug for TokenProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TokenProvider")
-            .field("token_url", &self.token_url)
+            // Joined onto the base URL, so it can carry the base URL's userinfo.
+            .field("token_url", &crate::error::redact_printed(self.token_url.as_str()))
             .finish_non_exhaustive()
     }
 }
@@ -340,7 +341,7 @@ fn ensure_secure_token_url(token_url: &str) -> Result<(), Error> {
         scheme => Err(Error::Config(format!(
             "refusing to send OAuth client credentials over {scheme:?} to {}: the token URL must use https \
              (plain http is allowed only for localhost and loopback addresses)",
-            crate::error::redact_url(token_url)
+            crate::error::redact_printed(token_url)
         ))),
     }
 }
@@ -510,6 +511,41 @@ mod tests {
             &[],
         );
         assert_eq!(absolute.token_url, "https://auth.example.com/t");
+    }
+
+    #[test]
+    fn debug_masks_the_token_urls_credentials() {
+        // The token URL is joined onto the base URL, whose userinfo it keeps.
+        let base = url::Url::parse("https://svc:pw@api.example.com/v1/").expect("a static base parses");
+        let provider = TokenProvider::new(
+            &base,
+            "/oauth/token?client_secret=s3cr3t",
+            "id".into(),
+            "secret".into(),
+            "",
+            &[],
+        );
+        let rendered = format!("{provider:?}");
+        assert!(
+            rendered.contains("https://***@api.example.com/oauth/token?client_secret=***"),
+            "{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_url_prints_its_credentials_masked() {
+        let base = url::Url::parse("http://svc:pw@api.example.com/v1/").expect("a static base parses");
+        let provider = TokenProvider::new(&base, "/oauth/token", "id".into(), "secret".into(), "", &[]);
+        let transport = ScriptedTransport::new(vec![]);
+        let error = token(&provider, &transport)
+            .await
+            .expect_err("an insecure token URL must be refused");
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("http://***@api.example.com/oauth/token"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("pw"), "{rendered}");
     }
 
     /// The client secret goes out in a Basic header, so a token URL that is not
