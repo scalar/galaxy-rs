@@ -87,7 +87,7 @@ const RETRY_AFTER_CEILING: Duration = Duration::from_secs(60);
 /// # Redaction
 ///
 /// Everything logged is derived from a request/response *envelope* and nothing
-/// else. URLs pass through [`crate::error::redact_url`] because API keys and
+/// else. URLs pass through [`crate::error::redact_printed`] because API keys and
 /// signed tokens routinely ride in query parameters; header values are never
 /// read (not even their names); request and response bodies are never touched;
 /// and error values are reduced to a static class label rather than rendered,
@@ -103,9 +103,16 @@ const RETRY_AFTER_CEILING: Duration = Duration::from_secs(60);
 mod trace {
     /// One request attempt is about to be dispatched. `attempt` is zero-based,
     /// so `attempt = 0` is the original request and `1..` are replays.
-    pub(super) fn attempt(method: &http::Method, uri: &http::Uri, attempt: u32) {
-        let url = crate::error::redact_url(&uri.to_string());
-        tracing::debug!(method = %method, url = %url, attempt, "sending request");
+    pub(super) fn attempt(request: &http::Request<crate::transport::SdkBody>, attempt: u32) {
+        let url = logged_url(request);
+        tracing::debug!(method = %request.method(), url = %url, attempt, "sending request");
+    }
+
+    /// The URL a request event logs: masked by the printed-URL rule, or cut to
+    /// its origin and path when the whole query is a credential.
+    pub(super) fn logged_url(request: &http::Request<crate::transport::SdkBody>) -> String {
+        let uri = request.uri();
+        crate::error::redact_printed(&uri.to_string())
     }
 
     /// A retryable status was received and a replay was scheduled. `source`
@@ -201,7 +208,7 @@ mod trace {
 /// optimizes out.
 #[cfg(not(feature = "tracing"))]
 mod trace {
-    pub(super) fn attempt(_: &http::Method, _: &http::Uri, _: u32) {}
+    pub(super) fn attempt(_: &http::Request<crate::transport::SdkBody>, _: u32) {}
     pub(super) fn retry_status(_: http::StatusCode, _: std::time::Duration, _: &'static str) {}
     pub(super) fn retry_transport(_: &crate::transport::TransportError, _: std::time::Duration) {}
     pub(super) fn completed(_: http::StatusCode, _: u32) {}
@@ -333,7 +340,7 @@ pub(crate) async fn send_attempts(
         let Some(mut current) = clone_request(&request) else {
             let mut request = request;
             stamp.apply(request.headers_mut(), attempt);
-            trace::attempt(request.method(), request.uri(), attempt);
+            trace::attempt(&request, attempt);
             return match execute_with_deadline(transport, sleep, request, deadline).await {
                 Ok(response) => {
                     trace::completed(response.status(), attempt + 1);
@@ -348,7 +355,7 @@ pub(crate) async fn send_attempts(
         // Each attempt is a fresh clone of the caller's request, so the
         // per-attempt headers are stamped onto the clone and never accumulate.
         stamp.apply(current.headers_mut(), attempt);
-        trace::attempt(current.method(), current.uri(), attempt);
+        trace::attempt(&current, attempt);
         match execute_with_deadline(transport, sleep, current, deadline).await {
             Ok(response) => {
                 if attempt < policy.max_retries && should_retry_response(&response) {
@@ -432,10 +439,11 @@ async fn execute_with_deadline(
 ///
 /// Returns [`Error::Transport`] with [`TransportErrorKind::Timeout`] when the
 /// body did not finish arriving within `deadline`, and otherwise whatever the
-/// wrapped read returned. The bound covers the non-success path too, so a server
-/// that sends a failing status and then stalls its error body reports that
-/// timeout rather than the [`Error::Api`] the status announced — waiting for
-/// that body is exactly the hang this exists to stop.
+/// wrapped read returned. The client's own decoders race only a success body
+/// this way: an error body is read under its own deadline and cut short at it
+/// (see `BodyDeadlines::api_error`), so its status still reaches the caller as
+/// the [`Error::Api`] it announced. A read wrapped whole here, error body
+/// included, reports the timeout.
 pub async fn read_with_deadline<T>(
     sleep: &dyn Sleep,
     deadline: Option<Duration>,
@@ -488,10 +496,24 @@ pub(crate) fn clone_request(request: &http::Request<SdkBody>) -> Option<http::Re
 /// Returns [`Error::ResponseTooLarge`] when the body exceeds `cap`, or
 /// [`Error::Transport`] when the underlying stream fails mid-read.
 pub(crate) async fn collect_capped(body: SdkBody, cap: usize) -> Result<Bytes, Error> {
-    let mut stream = body.into_data_stream();
+    collect_capped_stream(body.into_data_stream(), cap).await
+}
+
+/// [`collect_capped`] over any stream of chunks, such as a download body
+/// already bounded by the caller's timeout.
+///
+/// # Errors
+///
+/// Returns [`Error::ResponseTooLarge`] when the chunks exceed `cap`, or the
+/// first error the stream yields.
+pub(crate) async fn collect_capped_stream<E: Into<Error>>(
+    stream: impl futures_util::Stream<Item = Result<Bytes, E>>,
+    cap: usize,
+) -> Result<Bytes, Error> {
+    let mut stream = std::pin::pin!(stream);
     let mut collected: Vec<u8> = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(Error::from)?;
+        let chunk = chunk.map_err(Into::into)?;
         if collected.len().saturating_add(chunk.len()) > cap {
             return Err(Error::ResponseTooLarge { limit: cap });
         }
@@ -511,21 +533,112 @@ pub(crate) async fn collect_capped(body: SdkBody, cap: usize) -> Result<Bytes, E
 pub(crate) async fn collect_truncated(body: SdkBody, cap: usize) -> (Bytes, bool) {
     let mut stream = body.into_data_stream();
     let mut collected: Vec<u8> = Vec::new();
-    let mut truncated = false;
     while let Some(chunk) = stream.next().await {
         let Ok(chunk) = chunk else {
-            truncated = true;
-            break;
+            return (Bytes::from(collected), true);
         };
-        let remaining = cap.saturating_sub(collected.len());
-        if chunk.len() > remaining {
-            collected.extend_from_slice(&chunk[..remaining]);
-            truncated = true;
-            break;
+        if !keep_within_cap(&mut collected, &chunk, cap) {
+            return (Bytes::from(collected), true);
         }
-        collected.extend_from_slice(&chunk);
     }
-    (Bytes::from(collected), truncated)
+    (Bytes::from(collected), false)
+}
+
+/// Appends `chunk` to an error body being kept, up to `cap` bytes in all;
+/// `false` once the cap cut it short, which ends the read.
+fn keep_within_cap(collected: &mut Vec<u8>, chunk: &[u8], cap: usize) -> bool {
+    let remaining = cap.saturating_sub(collected.len());
+    if chunk.len() > remaining {
+        collected.extend_from_slice(&chunk[..remaining]);
+        return false;
+    }
+    collected.extend_from_slice(chunk);
+    true
+}
+
+/// [`collect_truncated`] that also stops once `limit` has passed, keeping what
+/// arrived and reporting it truncated.
+///
+/// An error response's status is already the answer, so a body that is slow to
+/// follow it shortens the diagnosis rather than replacing it with a timeout.
+/// Dropping the stream when the timer wins closes the connection.
+async fn collect_truncated_within(body: SdkBody, cap: usize, sleep: &dyn Sleep, limit: Duration) -> (Bytes, bool) {
+    let mut stream = std::pin::pin!(body.into_data_stream());
+    let mut timer = sleep.sleep(limit);
+    let mut collected: Vec<u8> = Vec::new();
+    loop {
+        match select(stream.next(), &mut timer).await {
+            Either::Left((Some(Ok(chunk)), _)) => {
+                if !keep_within_cap(&mut collected, &chunk, cap) {
+                    return (Bytes::from(collected), true);
+                }
+            }
+            Either::Left((Some(Err(_)), _)) | Either::Right(((), _)) => return (Bytes::from(collected), true),
+            Either::Left((None, _)) => return (Bytes::from(collected), false),
+        }
+    }
+}
+
+/// The deadlines for reading one buffered response: one for a success body and
+/// one for an error body.
+///
+/// They differ for a binary download, whose success body is bounded only by a
+/// timeout the caller set while its error body, small by construction, also
+/// gets the client's default; the client picks both (`body_deadline`).
+#[derive(Clone, Copy)]
+pub(crate) struct BodyDeadlines<'a> {
+    sleep: Option<&'a dyn Sleep>,
+    success: Option<Duration>,
+    error: Option<Duration>,
+}
+
+impl<'a> BodyDeadlines<'a> {
+    /// No bound on either body: the public decoders, which take no deadline.
+    pub(crate) const NONE: BodyDeadlines<'static> = BodyDeadlines {
+        sleep: None,
+        success: None,
+        error: None,
+    };
+
+    /// Deadlines raced on `sleep`'s timers; `None` leaves that body unbounded.
+    pub(crate) fn new(sleep: &'a dyn Sleep, success: Option<Duration>, error: Option<Duration>) -> Self {
+        Self {
+            sleep: Some(sleep),
+            success,
+            error,
+        }
+    }
+
+    /// Runs a success-body read under the success deadline (see
+    /// [`read_with_deadline`]): a body still arriving when it passes is a
+    /// timeout.
+    pub(crate) async fn read_success<T>(
+        self,
+        read: impl std::future::Future<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        match self.sleep {
+            Some(sleep) => read_with_deadline(sleep, self.success, read).await,
+            None => read.await,
+        }
+    }
+
+    /// The [`ApiError`] for an error status, its body read under the error
+    /// deadline and truncated at `cap`, or at whatever had arrived when the
+    /// deadline passed.
+    pub(crate) async fn api_error(self, parts: http::response::Parts, body: SdkBody, cap: usize) -> Error {
+        let request_id = request_id(&parts.headers);
+        let (bytes, truncated) = match (self.sleep, self.error) {
+            (Some(sleep), Some(limit)) => collect_truncated_within(body, cap, sleep, limit).await,
+            _ => collect_truncated(body, cap).await,
+        };
+        Error::from(ApiError::from_parts(
+            parts.status.as_u16(),
+            parts.headers,
+            request_id,
+            &bytes,
+            truncated,
+        ))
+    }
 }
 
 /// Decodes a JSON response, mapping non-success statuses to [`ApiError`].
@@ -542,54 +655,53 @@ pub(crate) async fn collect_truncated(body: SdkBody, cap: usize) -> (Bytes, bool
 /// does not match `T`, [`Error::ResponseTooLarge`] when a success body exceeds
 /// `cap`, or [`Error::Transport`] when a success body stream fails mid-read.
 pub async fn decode_json<T: DeserializeOwned>(response: http::Response<SdkBody>, cap: usize) -> Result<T, Error> {
-    decode_json_response(response, cap).await.map(|response| response.data)
+    decode_json_response(response, cap, BodyDeadlines::NONE)
+        .await
+        .map(|response| response.data)
 }
 
 /// Like [`decode_json`], but keeps the status, headers and request id of a
-/// success with the decoded body (`.send_with_response()`).
+/// success with the decoded body (`.send_with_response()`), and reads each body
+/// under its deadline in `deadlines`.
 ///
 /// # Errors
 ///
-/// As [`decode_json`].
+/// As [`decode_json`], plus [`Error::Transport`] when a success body does not
+/// arrive within its deadline. An error body that does not is kept as far as it
+/// arrived, and the result is still the [`Error::Api`] its status announced.
 pub(crate) async fn decode_json_response<T: DeserializeOwned>(
     response: http::Response<SdkBody>,
     cap: usize,
+    deadlines: BodyDeadlines<'_>,
 ) -> Result<Response<T>, Error> {
     let (parts, body) = response.into_parts();
-    let request_id = request_id(&parts.headers);
     // Status first: only success bodies may fail collection. Collecting before
     // checking would let an oversized error page (a 502 serving HTML) surface
     // as ResponseTooLarge, destroying the status/headers/request id.
-    if parts.status.is_success() {
-        // Decode failures on the success path are the ones worth tracing: a
-        // non-success status is already reported as the terminal outcome by
-        // `send_with_retries` and surfaces to the caller as a typed `ApiError`.
-        let bytes = collect_capped(body, cap)
-            .await
-            .inspect_err(|error| trace::decode_failed(parts.status, error))?;
-        // A successful response with an empty body (a 204, or a 200/202 with no
-        // content) is not valid JSON; decode it as `null` so `Option<T>` and
-        // unit-like return types succeed instead of failing with an EOF error.
-        let json: &[u8] = if bytes.is_empty() { b"null" } else { &bytes };
-        let data = serde_json::from_slice(json)
-            .map_err(Error::from)
-            .inspect_err(|error| trace::decode_failed(parts.status, error))?;
-        Ok(Response {
-            status: parts.status.as_u16(),
-            headers: parts.headers,
-            request_id,
-            data,
-        })
-    } else {
-        let (bytes, truncated) = collect_truncated(body, cap).await;
-        Err(Error::from(ApiError::from_parts(
-            parts.status.as_u16(),
-            parts.headers,
-            request_id,
-            &bytes,
-            truncated,
-        )))
+    if !parts.status.is_success() {
+        return Err(deadlines.api_error(parts, body, cap).await);
     }
+    let request_id = request_id(&parts.headers);
+    // Decode failures on the success path are the ones worth tracing: a
+    // non-success status is already reported as the terminal outcome by
+    // `send_with_retries` and surfaces to the caller as a typed `ApiError`.
+    let bytes = deadlines
+        .read_success(collect_capped(body, cap))
+        .await
+        .inspect_err(|error| trace::decode_failed(parts.status, error))?;
+    // A successful response with an empty body (a 204, or a 200/202 with no
+    // content) is not valid JSON; decode it as `null` so `Option<T>` and
+    // unit-like return types succeed instead of failing with an EOF error.
+    let json: &[u8] = if bytes.is_empty() { b"null" } else { &bytes };
+    let data = serde_json::from_slice(json)
+        .map_err(Error::from)
+        .inspect_err(|error| trace::decode_failed(parts.status, error))?;
+    Ok(Response {
+        status: parts.status.as_u16(),
+        headers: parts.headers,
+        request_id,
+        data,
+    })
 }
 
 /// Decodes a binary response body, mapping non-success statuses to [`ApiError`].
@@ -605,43 +717,40 @@ pub(crate) async fn decode_json_response<T: DeserializeOwned>(
 /// `cap`), [`Error::ResponseTooLarge`] when a success body exceeds `cap`, or
 /// [`Error::Transport`] when a success body stream fails mid-read.
 pub async fn decode_bytes(response: http::Response<SdkBody>, cap: usize) -> Result<Bytes, Error> {
-    decode_bytes_response(response, cap).await.map(|response| response.data)
+    decode_bytes_response(response, cap, BodyDeadlines::NONE)
+        .await
+        .map(|response| response.data)
 }
 
 /// Like [`decode_bytes`], but keeps the status, headers and request id of a
-/// success with the body (`.send_with_response()`).
+/// success with the body (`.send_with_response()`), and reads each body under
+/// its deadline in `deadlines`.
 ///
 /// # Errors
 ///
-/// As [`decode_bytes`].
+/// As [`decode_json_response`], without the serde case.
 pub(crate) async fn decode_bytes_response(
     response: http::Response<SdkBody>,
     cap: usize,
+    deadlines: BodyDeadlines<'_>,
 ) -> Result<Response<Bytes>, Error> {
     let (parts, body) = response.into_parts();
-    let request_id = request_id(&parts.headers);
-    // Status first — see `decode_json` for why error bodies must not be able
-    // to fail collection.
-    if parts.status.is_success() {
-        let data = collect_capped(body, cap)
-            .await
-            .inspect_err(|error| trace::decode_failed(parts.status, error))?;
-        Ok(Response {
-            status: parts.status.as_u16(),
-            headers: parts.headers,
-            request_id,
-            data,
-        })
-    } else {
-        let (bytes, truncated) = collect_truncated(body, cap).await;
-        Err(Error::from(ApiError::from_parts(
-            parts.status.as_u16(),
-            parts.headers,
-            request_id,
-            &bytes,
-            truncated,
-        )))
+    // Status first — see `decode_json_response` for why error bodies must not
+    // be able to fail collection.
+    if !parts.status.is_success() {
+        return Err(deadlines.api_error(parts, body, cap).await);
     }
+    let request_id = request_id(&parts.headers);
+    let data = deadlines
+        .read_success(collect_capped(body, cap))
+        .await
+        .inspect_err(|error| trace::decode_failed(parts.status, error))?;
+    Ok(Response {
+        status: parts.status.as_u16(),
+        headers: parts.headers,
+        request_id,
+        data,
+    })
 }
 
 /// Consumes a no-content response, mapping non-success statuses to [`ApiError`].
@@ -656,39 +765,41 @@ pub(crate) async fn decode_bytes_response(
 /// Returns [`Error::Api`] for a non-success status, its body truncated at
 /// `cap`.
 pub async fn decode_empty(response: http::Response<SdkBody>, cap: usize) -> Result<(), Error> {
-    decode_empty_response(response, cap).await.map(|response| response.data)
+    decode_empty_response(response, cap, BodyDeadlines::NONE)
+        .await
+        .map(|response| response.data)
 }
 
 /// Like [`decode_empty`], but keeps the status, headers and request id of a
-/// success (`.send_with_response()`).
+/// success (`.send_with_response()`), and reads each body under its deadline in
+/// `deadlines`.
 ///
 /// # Errors
 ///
-/// As [`decode_empty`].
+/// As [`decode_empty`], plus [`Error::Transport`] when a success body is still
+/// arriving at its deadline; an error body is kept as far as it arrived.
 pub(crate) async fn decode_empty_response(
     response: http::Response<SdkBody>,
     cap: usize,
+    deadlines: BodyDeadlines<'_>,
 ) -> Result<Response<()>, Error> {
     let (parts, body) = response.into_parts();
-    let request_id = request_id(&parts.headers);
-    if parts.status.is_success() {
-        drain_for_reuse(body).await;
-        Ok(Response {
-            status: parts.status.as_u16(),
-            headers: parts.headers,
-            request_id,
-            data: (),
-        })
-    } else {
-        let (bytes, truncated) = collect_truncated(body, cap).await;
-        Err(Error::from(ApiError::from_parts(
-            parts.status.as_u16(),
-            parts.headers,
-            request_id,
-            &bytes,
-            truncated,
-        )))
+    if !parts.status.is_success() {
+        return Err(deadlines.api_error(parts, body, cap).await);
     }
+    let request_id = request_id(&parts.headers);
+    deadlines
+        .read_success(async {
+            drain_for_reuse(body).await;
+            Ok(())
+        })
+        .await?;
+    Ok(Response {
+        status: parts.status.as_u16(),
+        headers: parts.headers,
+        request_id,
+        data: (),
+    })
 }
 
 /// Drains up to [`RETRY_DRAIN_LIMIT`] bytes of a response body being discarded
@@ -2186,11 +2297,59 @@ mod tests {
         assert!(sleep.delays().is_empty(), "no timer may be armed without a deadline");
     }
 
+    /// A response of `status` whose body sends `first` and then never finishes.
+    fn stalled_after(status: u16, first: &'static [u8]) -> http::Response<SdkBody> {
+        let body = futures_util::stream::iter([Ok::<_, TransportError>(Bytes::from_static(first))])
+            .chain(futures_util::stream::pending());
+        http::Response::builder()
+            .status(status)
+            .header("x-request-id", "req_stalled")
+            .body(SdkBody::from_stream(body))
+            .expect("statically valid response parts must build")
+    }
+
+    #[tokio::test]
+    async fn a_stalled_error_body_is_cut_short_and_still_reports_the_api_error() {
+        // The error body sends a few bytes and stalls. Its deadline ends the read,
+        // keeping what arrived, and the status still reaches the caller.
+        let sleep = RecordingSleep::default();
+        let deadlines = BodyDeadlines::new(&sleep, None, Some(Duration::from_secs(2)));
+        let error = decode_json_response::<serde_json::Value>(stalled_after(500, b"{\"mess"), 1024, deadlines)
+            .await
+            .expect_err("a 500 is not a success");
+        match error {
+            Error::Api(api) => {
+                assert_eq!(api.status, 500);
+                assert_eq!(api.request_id.as_deref(), Some("req_stalled"));
+                assert!(api.truncated, "the body was cut short at the deadline");
+            }
+            other => panic!("expected Error::Api, got {other:?}"),
+        }
+        assert_eq!(sleep.delays(), vec![Duration::from_secs(2)]);
+    }
+
+    #[tokio::test]
+    async fn the_success_deadline_does_not_bound_an_error_body() {
+        // A shorter success deadline beside the error one: the 404's stalled body is
+        // bounded by the error deadline alone, never by the success one or the lesser.
+        let sleep = RecordingSleep::default();
+        let deadlines = BodyDeadlines::new(&sleep, Some(Duration::from_secs(1)), Some(Duration::from_secs(3)));
+        let error = decode_bytes_response(stalled_after(404, b"gone"), 1024, deadlines)
+            .await
+            .expect_err("a 404");
+        assert!(
+            matches!(error, Error::Api(ref api) if api.status == 404 && api.truncated),
+            "{error:?}"
+        );
+        assert_eq!(sleep.delays(), vec![Duration::from_secs(3)]);
+    }
+
     #[tokio::test]
     async fn a_non_success_body_under_a_deadline_still_reports_the_api_error() {
-        // The deadline wraps the whole decode, so it bounds error-body buffering
-        // too. An error body that does arrive must therefore keep reaching the
-        // caller as a status-carrying `Error::Api`, never flattened to a timeout.
+        // A caller wrapping a public decoder in `read_with_deadline` bounds its
+        // error-body buffering too. An error body that does arrive must keep
+        // reaching the caller as a status-carrying `Error::Api`, never flattened
+        // to a timeout.
         let response = http::Response::builder()
             .status(503)
             .header("x-request-id", "req_503")
@@ -2452,11 +2611,11 @@ mod tests {
                 !rendered.contains("authorization"),
                 "header names must not be logged: {rendered}"
             );
-            // The URL is still there — redacted, not dropped — so the event
-            // stays diagnosable.
+            // The URL is still there — masked, not dropped — so the event stays
+            // diagnosable: the credential value goes, the other parameters stay.
             assert!(
-                rendered.contains("url=https://api.example.com/v1/items?…"),
-                "redacted url missing: {rendered}"
+                rendered.contains("url=https://api.example.com/v1/items?api_key=***&page=2"),
+                "masked url missing: {rendered}"
             );
             // The retry decision reports where the delay came from.
             assert!(

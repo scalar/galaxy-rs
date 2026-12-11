@@ -106,8 +106,22 @@ impl Planet {
         self
     }
 
+    /// Sets `description` in place; the `&mut self` form of `with_description`.
+    ///
+    /// To send an explicit `null` instead, assign `description = Some(None)` on the built value.
+    pub fn set_description(&mut self, value: impl Into<String>) -> &mut Self {
+        self.description = Some(Some(value.into()));
+        self
+    }
+
     /// Sets `habitability_index`, which `new` leaves unset.
     pub fn with_habitability_index(mut self, value: f64) -> Self {
+        self.habitability_index = Some(value);
+        self
+    }
+
+    /// Sets `habitability_index` in place; the `&mut self` form of `with_habitability_index`.
+    pub fn set_habitability_index(&mut self, value: f64) -> &mut Self {
         self.habitability_index = Some(value);
         self
     }
@@ -118,14 +132,32 @@ impl Planet {
         self
     }
 
+    /// Sets `physical_properties` in place; the `&mut self` form of `with_physical_properties`.
+    pub fn set_physical_properties(&mut self, value: PlanetPhysicalProperties) -> &mut Self {
+        self.physical_properties = Some(value);
+        self
+    }
+
     /// Sets `atmosphere`, which `new` leaves unset.
     pub fn with_atmosphere(mut self, value: Vec<PlanetAtmosphere>) -> Self {
         self.atmosphere = Some(value);
         self
     }
 
+    /// Sets `atmosphere` in place; the `&mut self` form of `with_atmosphere`.
+    pub fn set_atmosphere(&mut self, value: Vec<PlanetAtmosphere>) -> &mut Self {
+        self.atmosphere = Some(value);
+        self
+    }
+
     /// Sets `discovered_at`, which `new` leaves unset.
     pub fn with_discovered_at(mut self, value: chrono::DateTime<chrono::FixedOffset>) -> Self {
+        self.discovered_at = Some(value);
+        self
+    }
+
+    /// Sets `discovered_at` in place; the `&mut self` form of `with_discovered_at`.
+    pub fn set_discovered_at(&mut self, value: chrono::DateTime<chrono::FixedOffset>) -> &mut Self {
         self.discovered_at = Some(value);
         self
     }
@@ -138,8 +170,22 @@ impl Planet {
         self
     }
 
+    /// Sets `image` in place; the `&mut self` form of `with_image`.
+    ///
+    /// To send an explicit `null` instead, assign `image = Some(None)` on the built value.
+    pub fn set_image(&mut self, value: impl Into<String>) -> &mut Self {
+        self.image = Some(Some(value.into()));
+        self
+    }
+
     /// Sets `satellites`, which `new` leaves unset.
     pub fn with_satellites(mut self, value: Vec<Satellite>) -> Self {
+        self.satellites = Some(value);
+        self
+    }
+
+    /// Sets `satellites` in place; the `&mut self` form of `with_satellites`.
+    pub fn set_satellites(&mut self, value: Vec<Satellite>) -> &mut Self {
         self.satellites = Some(value);
         self
     }
@@ -150,8 +196,20 @@ impl Planet {
         self
     }
 
+    /// Sets `creator` in place; the `&mut self` form of `with_creator`.
+    pub fn set_creator(&mut self, value: User) -> &mut Self {
+        self.creator = Some(value);
+        self
+    }
+
     /// Sets `tags`, which `new` leaves unset.
     pub fn with_tags(mut self, value: Vec<String>) -> Self {
+        self.tags = Some(value);
+        self
+    }
+
+    /// Sets `tags` in place; the `&mut self` form of `with_tags`.
+    pub fn set_tags(&mut self, value: Vec<String>) -> &mut Self {
         self.tags = Some(value);
         self
     }
@@ -162,14 +220,32 @@ impl Planet {
         self
     }
 
+    /// Sets `last_updated` in place; the `&mut self` form of `with_last_updated`.
+    pub fn set_last_updated(&mut self, value: chrono::DateTime<chrono::FixedOffset>) -> &mut Self {
+        self.last_updated = Some(value);
+        self
+    }
+
     /// Sets `success_callback_url`, which `new` leaves unset.
     pub fn with_success_callback_url(mut self, value: impl Into<String>) -> Self {
         self.success_callback_url = Some(value.into());
         self
     }
 
+    /// Sets `success_callback_url` in place; the `&mut self` form of `with_success_callback_url`.
+    pub fn set_success_callback_url(&mut self, value: impl Into<String>) -> &mut Self {
+        self.success_callback_url = Some(value.into());
+        self
+    }
+
     /// Sets `failure_callback_url`, which `new` leaves unset.
     pub fn with_failure_callback_url(mut self, value: impl Into<String>) -> Self {
+        self.failure_callback_url = Some(value.into());
+        self
+    }
+
+    /// Sets `failure_callback_url` in place; the `&mut self` form of `with_failure_callback_url`.
+    pub fn set_failure_callback_url(&mut self, value: impl Into<String>) -> &mut Self {
         self.failure_callback_url = Some(value.into());
         self
     }
@@ -266,8 +342,22 @@ impl PlanetParam {
         self
     }
 
+    /// Sets `description` in place; the `&mut self` form of `with_description`.
+    ///
+    /// To send an explicit `null` instead, assign `description = Some(None)` on the built value.
+    pub fn set_description(&mut self, value: impl Into<String>) -> &mut Self {
+        self.description = Some(Some(value.into()));
+        self
+    }
+
     /// Sets `habitability_index`, which `new` leaves unset.
     pub fn with_habitability_index(mut self, value: f64) -> Self {
+        self.habitability_index = Some(value);
+        self
+    }
+
+    /// Sets `habitability_index` in place; the `&mut self` form of `with_habitability_index`.
+    pub fn set_habitability_index(&mut self, value: f64) -> &mut Self {
         self.habitability_index = Some(value);
         self
     }
@@ -278,14 +368,32 @@ impl PlanetParam {
         self
     }
 
+    /// Sets `physical_properties` in place; the `&mut self` form of `with_physical_properties`.
+    pub fn set_physical_properties(&mut self, value: PlanetPhysicalProperties) -> &mut Self {
+        self.physical_properties = Some(value);
+        self
+    }
+
     /// Sets `atmosphere`, which `new` leaves unset.
     pub fn with_atmosphere(mut self, value: Vec<PlanetAtmosphere>) -> Self {
         self.atmosphere = Some(value);
         self
     }
 
+    /// Sets `atmosphere` in place; the `&mut self` form of `with_atmosphere`.
+    pub fn set_atmosphere(&mut self, value: Vec<PlanetAtmosphere>) -> &mut Self {
+        self.atmosphere = Some(value);
+        self
+    }
+
     /// Sets `discovered_at`, which `new` leaves unset.
     pub fn with_discovered_at(mut self, value: chrono::DateTime<chrono::FixedOffset>) -> Self {
+        self.discovered_at = Some(value);
+        self
+    }
+
+    /// Sets `discovered_at` in place; the `&mut self` form of `with_discovered_at`.
+    pub fn set_discovered_at(&mut self, value: chrono::DateTime<chrono::FixedOffset>) -> &mut Self {
         self.discovered_at = Some(value);
         self
     }
@@ -298,8 +406,22 @@ impl PlanetParam {
         self
     }
 
+    /// Sets `image` in place; the `&mut self` form of `with_image`.
+    ///
+    /// To send an explicit `null` instead, assign `image = Some(None)` on the built value.
+    pub fn set_image(&mut self, value: impl Into<String>) -> &mut Self {
+        self.image = Some(Some(value.into()));
+        self
+    }
+
     /// Sets `satellites`, which `new` leaves unset.
     pub fn with_satellites(mut self, value: Vec<SatelliteParam>) -> Self {
+        self.satellites = Some(value);
+        self
+    }
+
+    /// Sets `satellites` in place; the `&mut self` form of `with_satellites`.
+    pub fn set_satellites(&mut self, value: Vec<SatelliteParam>) -> &mut Self {
         self.satellites = Some(value);
         self
     }
@@ -310,8 +432,20 @@ impl PlanetParam {
         self
     }
 
+    /// Sets `creator` in place; the `&mut self` form of `with_creator`.
+    pub fn set_creator(&mut self, value: UserParam) -> &mut Self {
+        self.creator = Some(value);
+        self
+    }
+
     /// Sets `tags`, which `new` leaves unset.
     pub fn with_tags(mut self, value: Vec<String>) -> Self {
+        self.tags = Some(value);
+        self
+    }
+
+    /// Sets `tags` in place; the `&mut self` form of `with_tags`.
+    pub fn set_tags(&mut self, value: Vec<String>) -> &mut Self {
         self.tags = Some(value);
         self
     }
@@ -322,8 +456,20 @@ impl PlanetParam {
         self
     }
 
+    /// Sets `success_callback_url` in place; the `&mut self` form of `with_success_callback_url`.
+    pub fn set_success_callback_url(&mut self, value: impl Into<String>) -> &mut Self {
+        self.success_callback_url = Some(value.into());
+        self
+    }
+
     /// Sets `failure_callback_url`, which `new` leaves unset.
     pub fn with_failure_callback_url(mut self, value: impl Into<String>) -> Self {
+        self.failure_callback_url = Some(value.into());
+        self
+    }
+
+    /// Sets `failure_callback_url` in place; the `&mut self` form of `with_failure_callback_url`.
+    pub fn set_failure_callback_url(&mut self, value: impl Into<String>) -> &mut Self {
         self.failure_callback_url = Some(value.into());
         self
     }
@@ -420,8 +566,22 @@ impl PlanetsCreateBody {
         self
     }
 
+    /// Sets `description` in place; the `&mut self` form of `with_description`.
+    ///
+    /// To send an explicit `null` instead, assign `description = Some(None)` on the built value.
+    pub fn set_description(&mut self, value: impl Into<String>) -> &mut Self {
+        self.description = Some(Some(value.into()));
+        self
+    }
+
     /// Sets `habitability_index`, which `new` leaves unset.
     pub fn with_habitability_index(mut self, value: f64) -> Self {
+        self.habitability_index = Some(value);
+        self
+    }
+
+    /// Sets `habitability_index` in place; the `&mut self` form of `with_habitability_index`.
+    pub fn set_habitability_index(&mut self, value: f64) -> &mut Self {
         self.habitability_index = Some(value);
         self
     }
@@ -432,14 +592,32 @@ impl PlanetsCreateBody {
         self
     }
 
+    /// Sets `physical_properties` in place; the `&mut self` form of `with_physical_properties`.
+    pub fn set_physical_properties(&mut self, value: PlanetPhysicalProperties) -> &mut Self {
+        self.physical_properties = Some(value);
+        self
+    }
+
     /// Sets `atmosphere`, which `new` leaves unset.
     pub fn with_atmosphere(mut self, value: Vec<PlanetAtmosphere>) -> Self {
         self.atmosphere = Some(value);
         self
     }
 
+    /// Sets `atmosphere` in place; the `&mut self` form of `with_atmosphere`.
+    pub fn set_atmosphere(&mut self, value: Vec<PlanetAtmosphere>) -> &mut Self {
+        self.atmosphere = Some(value);
+        self
+    }
+
     /// Sets `discovered_at`, which `new` leaves unset.
     pub fn with_discovered_at(mut self, value: chrono::DateTime<chrono::FixedOffset>) -> Self {
+        self.discovered_at = Some(value);
+        self
+    }
+
+    /// Sets `discovered_at` in place; the `&mut self` form of `with_discovered_at`.
+    pub fn set_discovered_at(&mut self, value: chrono::DateTime<chrono::FixedOffset>) -> &mut Self {
         self.discovered_at = Some(value);
         self
     }
@@ -452,8 +630,22 @@ impl PlanetsCreateBody {
         self
     }
 
+    /// Sets `image` in place; the `&mut self` form of `with_image`.
+    ///
+    /// To send an explicit `null` instead, assign `image = Some(None)` on the built value.
+    pub fn set_image(&mut self, value: impl Into<String>) -> &mut Self {
+        self.image = Some(Some(value.into()));
+        self
+    }
+
     /// Sets `satellites`, which `new` leaves unset.
     pub fn with_satellites(mut self, value: Vec<SatelliteParam>) -> Self {
+        self.satellites = Some(value);
+        self
+    }
+
+    /// Sets `satellites` in place; the `&mut self` form of `with_satellites`.
+    pub fn set_satellites(&mut self, value: Vec<SatelliteParam>) -> &mut Self {
         self.satellites = Some(value);
         self
     }
@@ -464,8 +656,20 @@ impl PlanetsCreateBody {
         self
     }
 
+    /// Sets `creator` in place; the `&mut self` form of `with_creator`.
+    pub fn set_creator(&mut self, value: UserParam) -> &mut Self {
+        self.creator = Some(value);
+        self
+    }
+
     /// Sets `tags`, which `new` leaves unset.
     pub fn with_tags(mut self, value: Vec<String>) -> Self {
+        self.tags = Some(value);
+        self
+    }
+
+    /// Sets `tags` in place; the `&mut self` form of `with_tags`.
+    pub fn set_tags(&mut self, value: Vec<String>) -> &mut Self {
         self.tags = Some(value);
         self
     }
@@ -476,8 +680,20 @@ impl PlanetsCreateBody {
         self
     }
 
+    /// Sets `success_callback_url` in place; the `&mut self` form of `with_success_callback_url`.
+    pub fn set_success_callback_url(&mut self, value: impl Into<String>) -> &mut Self {
+        self.success_callback_url = Some(value.into());
+        self
+    }
+
     /// Sets `failure_callback_url`, which `new` leaves unset.
     pub fn with_failure_callback_url(mut self, value: impl Into<String>) -> Self {
+        self.failure_callback_url = Some(value.into());
+        self
+    }
+
+    /// Sets `failure_callback_url` in place; the `&mut self` form of `with_failure_callback_url`.
+    pub fn set_failure_callback_url(&mut self, value: impl Into<String>) -> &mut Self {
         self.failure_callback_url = Some(value.into());
         self
     }
@@ -574,8 +790,22 @@ impl PlanetsUpdateBody {
         self
     }
 
+    /// Sets `description` in place; the `&mut self` form of `with_description`.
+    ///
+    /// To send an explicit `null` instead, assign `description = Some(None)` on the built value.
+    pub fn set_description(&mut self, value: impl Into<String>) -> &mut Self {
+        self.description = Some(Some(value.into()));
+        self
+    }
+
     /// Sets `habitability_index`, which `new` leaves unset.
     pub fn with_habitability_index(mut self, value: f64) -> Self {
+        self.habitability_index = Some(value);
+        self
+    }
+
+    /// Sets `habitability_index` in place; the `&mut self` form of `with_habitability_index`.
+    pub fn set_habitability_index(&mut self, value: f64) -> &mut Self {
         self.habitability_index = Some(value);
         self
     }
@@ -586,14 +816,32 @@ impl PlanetsUpdateBody {
         self
     }
 
+    /// Sets `physical_properties` in place; the `&mut self` form of `with_physical_properties`.
+    pub fn set_physical_properties(&mut self, value: PlanetPhysicalProperties) -> &mut Self {
+        self.physical_properties = Some(value);
+        self
+    }
+
     /// Sets `atmosphere`, which `new` leaves unset.
     pub fn with_atmosphere(mut self, value: Vec<PlanetAtmosphere>) -> Self {
         self.atmosphere = Some(value);
         self
     }
 
+    /// Sets `atmosphere` in place; the `&mut self` form of `with_atmosphere`.
+    pub fn set_atmosphere(&mut self, value: Vec<PlanetAtmosphere>) -> &mut Self {
+        self.atmosphere = Some(value);
+        self
+    }
+
     /// Sets `discovered_at`, which `new` leaves unset.
     pub fn with_discovered_at(mut self, value: chrono::DateTime<chrono::FixedOffset>) -> Self {
+        self.discovered_at = Some(value);
+        self
+    }
+
+    /// Sets `discovered_at` in place; the `&mut self` form of `with_discovered_at`.
+    pub fn set_discovered_at(&mut self, value: chrono::DateTime<chrono::FixedOffset>) -> &mut Self {
         self.discovered_at = Some(value);
         self
     }
@@ -606,8 +854,22 @@ impl PlanetsUpdateBody {
         self
     }
 
+    /// Sets `image` in place; the `&mut self` form of `with_image`.
+    ///
+    /// To send an explicit `null` instead, assign `image = Some(None)` on the built value.
+    pub fn set_image(&mut self, value: impl Into<String>) -> &mut Self {
+        self.image = Some(Some(value.into()));
+        self
+    }
+
     /// Sets `satellites`, which `new` leaves unset.
     pub fn with_satellites(mut self, value: Vec<SatelliteParam>) -> Self {
+        self.satellites = Some(value);
+        self
+    }
+
+    /// Sets `satellites` in place; the `&mut self` form of `with_satellites`.
+    pub fn set_satellites(&mut self, value: Vec<SatelliteParam>) -> &mut Self {
         self.satellites = Some(value);
         self
     }
@@ -618,8 +880,20 @@ impl PlanetsUpdateBody {
         self
     }
 
+    /// Sets `creator` in place; the `&mut self` form of `with_creator`.
+    pub fn set_creator(&mut self, value: UserParam) -> &mut Self {
+        self.creator = Some(value);
+        self
+    }
+
     /// Sets `tags`, which `new` leaves unset.
     pub fn with_tags(mut self, value: Vec<String>) -> Self {
+        self.tags = Some(value);
+        self
+    }
+
+    /// Sets `tags` in place; the `&mut self` form of `with_tags`.
+    pub fn set_tags(&mut self, value: Vec<String>) -> &mut Self {
         self.tags = Some(value);
         self
     }
@@ -630,8 +904,20 @@ impl PlanetsUpdateBody {
         self
     }
 
+    /// Sets `success_callback_url` in place; the `&mut self` form of `with_success_callback_url`.
+    pub fn set_success_callback_url(&mut self, value: impl Into<String>) -> &mut Self {
+        self.success_callback_url = Some(value.into());
+        self
+    }
+
     /// Sets `failure_callback_url`, which `new` leaves unset.
     pub fn with_failure_callback_url(mut self, value: impl Into<String>) -> Self {
+        self.failure_callback_url = Some(value.into());
+        self
+    }
+
+    /// Sets `failure_callback_url` in place; the `&mut self` form of `with_failure_callback_url`.
+    pub fn set_failure_callback_url(&mut self, value: impl Into<String>) -> &mut Self {
         self.failure_callback_url = Some(value.into());
         self
     }
@@ -666,8 +952,20 @@ impl PlanetsListResponse {
         self
     }
 
+    /// Sets `data` in place; the `&mut self` form of `with_data`.
+    pub fn set_data(&mut self, value: Vec<Planet>) -> &mut Self {
+        self.data = Some(value);
+        self
+    }
+
     /// Sets `meta`, which `new` leaves unset.
     pub fn with_meta(mut self, value: PlanetsListResponseMeta) -> Self {
+        self.meta = Some(value);
+        self
+    }
+
+    /// Sets `meta` in place; the `&mut self` form of `with_meta`.
+    pub fn set_meta(&mut self, value: PlanetsListResponseMeta) -> &mut Self {
         self.meta = Some(value);
         self
     }
@@ -712,8 +1010,20 @@ impl PlanetsListResponseMeta {
         self
     }
 
+    /// Sets `limit` in place; the `&mut self` form of `with_limit`.
+    pub fn set_limit(&mut self, value: i64) -> &mut Self {
+        self.limit = Some(value);
+        self
+    }
+
     /// Sets `offset`, which `new` leaves unset.
     pub fn with_offset(mut self, value: i64) -> Self {
+        self.offset = Some(value);
+        self
+    }
+
+    /// Sets `offset` in place; the `&mut self` form of `with_offset`.
+    pub fn set_offset(&mut self, value: i64) -> &mut Self {
         self.offset = Some(value);
         self
     }
@@ -724,8 +1034,20 @@ impl PlanetsListResponseMeta {
         self
     }
 
+    /// Sets `total` in place; the `&mut self` form of `with_total`.
+    pub fn set_total(&mut self, value: i64) -> &mut Self {
+        self.total = Some(value);
+        self
+    }
+
     /// Sets `next`, which `new` leaves unset.
     pub fn with_next(mut self, value: impl Into<String>) -> Self {
+        self.next = Some(value.into());
+        self
+    }
+
+    /// Sets `next` in place; the `&mut self` form of `with_next`.
+    pub fn set_next(&mut self, value: impl Into<String>) -> &mut Self {
         self.next = Some(value.into());
         self
     }
@@ -782,8 +1104,20 @@ impl PlanetsUploadImageResponse {
         self
     }
 
+    /// Sets `message` in place; the `&mut self` form of `with_message`.
+    pub fn set_message(&mut self, value: impl Into<String>) -> &mut Self {
+        self.message = Some(value.into());
+        self
+    }
+
     /// Sets `image_url`, which `new` leaves unset.
     pub fn with_image_url(mut self, value: impl Into<String>) -> Self {
+        self.image_url = Some(value.into());
+        self
+    }
+
+    /// Sets `image_url` in place; the `&mut self` form of `with_image_url`.
+    pub fn set_image_url(&mut self, value: impl Into<String>) -> &mut Self {
         self.image_url = Some(value.into());
         self
     }
@@ -794,14 +1128,32 @@ impl PlanetsUploadImageResponse {
         self
     }
 
+    /// Sets `uploaded_at` in place; the `&mut self` form of `with_uploaded_at`.
+    pub fn set_uploaded_at(&mut self, value: chrono::DateTime<chrono::FixedOffset>) -> &mut Self {
+        self.uploaded_at = Some(value);
+        self
+    }
+
     /// Sets `file_size`, which `new` leaves unset.
     pub fn with_file_size(mut self, value: i64) -> Self {
         self.file_size = Some(value);
         self
     }
 
+    /// Sets `file_size` in place; the `&mut self` form of `with_file_size`.
+    pub fn set_file_size(&mut self, value: i64) -> &mut Self {
+        self.file_size = Some(value);
+        self
+    }
+
     /// Sets `mime_type`, which `new` leaves unset.
     pub fn with_mime_type(mut self, value: impl Into<String>) -> Self {
+        self.mime_type = Some(value.into());
+        self
+    }
+
+    /// Sets `mime_type` in place; the `&mut self` form of `with_mime_type`.
+    pub fn set_mime_type(&mut self, value: impl Into<String>) -> &mut Self {
         self.mime_type = Some(value.into());
         self
     }
@@ -831,6 +1183,12 @@ impl PlanetsUploadImageBody {
 
     /// Sets `image`, which `new` leaves unset.
     pub fn with_image(mut self, value: impl Into<String>) -> Self {
+        self.image = Some(value.into());
+        self
+    }
+
+    /// Sets `image` in place; the `&mut self` form of `with_image`.
+    pub fn set_image(&mut self, value: impl Into<String>) -> &mut Self {
         self.image = Some(value.into());
         self
     }
@@ -894,8 +1252,20 @@ impl PlanetPhysicalProperties {
         self
     }
 
+    /// Sets `mass` in place; the `&mut self` form of `with_mass`.
+    pub fn set_mass(&mut self, value: f64) -> &mut Self {
+        self.mass = Some(value);
+        self
+    }
+
     /// Sets `radius`, which `new` leaves unset.
     pub fn with_radius(mut self, value: f64) -> Self {
+        self.radius = Some(value);
+        self
+    }
+
+    /// Sets `radius` in place; the `&mut self` form of `with_radius`.
+    pub fn set_radius(&mut self, value: f64) -> &mut Self {
         self.radius = Some(value);
         self
     }
@@ -906,14 +1276,32 @@ impl PlanetPhysicalProperties {
         self
     }
 
+    /// Sets `gravity` in place; the `&mut self` form of `with_gravity`.
+    pub fn set_gravity(&mut self, value: f64) -> &mut Self {
+        self.gravity = Some(value);
+        self
+    }
+
     /// Sets `temperature`, which `new` leaves unset.
     pub fn with_temperature(mut self, value: PlanetPhysicalPropertiesTemperature) -> Self {
         self.temperature = Some(value);
         self
     }
 
+    /// Sets `temperature` in place; the `&mut self` form of `with_temperature`.
+    pub fn set_temperature(&mut self, value: PlanetPhysicalPropertiesTemperature) -> &mut Self {
+        self.temperature = Some(value);
+        self
+    }
+
     /// Adds one entry to `additional_properties`, the keys the named fields do not cover.
     pub fn with_additional_property(mut self, key: impl Into<String>, value: f64) -> Self {
+        self.additional_properties.insert(key.into(), value);
+        self
+    }
+
+    /// Adds one entry to `additional_properties` in place; the `&mut self` form of `with_additional_property`.
+    pub fn set_additional_property(&mut self, key: impl Into<String>, value: f64) -> &mut Self {
         self.additional_properties.insert(key.into(), value);
         self
     }
@@ -974,8 +1362,20 @@ impl PlanetPhysicalPropertiesTemperature {
         self
     }
 
+    /// Sets `min` in place; the `&mut self` form of `with_min`.
+    pub fn set_min(&mut self, value: f64) -> &mut Self {
+        self.min = Some(value);
+        self
+    }
+
     /// Sets `max`, which `new` leaves unset.
     pub fn with_max(mut self, value: f64) -> Self {
+        self.max = Some(value);
+        self
+    }
+
+    /// Sets `max` in place; the `&mut self` form of `with_max`.
+    pub fn set_max(&mut self, value: f64) -> &mut Self {
         self.max = Some(value);
         self
     }
@@ -986,8 +1386,20 @@ impl PlanetPhysicalPropertiesTemperature {
         self
     }
 
+    /// Sets `average` in place; the `&mut self` form of `with_average`.
+    pub fn set_average(&mut self, value: f64) -> &mut Self {
+        self.average = Some(value);
+        self
+    }
+
     /// Adds one entry to `additional_properties`, the keys the named fields do not cover.
     pub fn with_additional_property(mut self, key: impl Into<String>, value: f64) -> Self {
+        self.additional_properties.insert(key.into(), value);
+        self
+    }
+
+    /// Adds one entry to `additional_properties` in place; the `&mut self` form of `with_additional_property`.
+    pub fn set_additional_property(&mut self, key: impl Into<String>, value: f64) -> &mut Self {
         self.additional_properties.insert(key.into(), value);
         self
     }
@@ -1033,14 +1445,32 @@ impl PlanetAtmosphere {
         self
     }
 
+    /// Sets `compound` in place; the `&mut self` form of `with_compound`.
+    pub fn set_compound(&mut self, value: impl Into<String>) -> &mut Self {
+        self.compound = Some(value.into());
+        self
+    }
+
     /// Sets `percentage`, which `new` leaves unset.
     pub fn with_percentage(mut self, value: f64) -> Self {
         self.percentage = Some(value);
         self
     }
 
+    /// Sets `percentage` in place; the `&mut self` form of `with_percentage`.
+    pub fn set_percentage(&mut self, value: f64) -> &mut Self {
+        self.percentage = Some(value);
+        self
+    }
+
     /// Adds one entry to `additional_properties`, the keys the named fields do not cover.
     pub fn with_additional_property(mut self, key: impl Into<String>, value: String) -> Self {
+        self.additional_properties.insert(key.into(), value);
+        self
+    }
+
+    /// Adds one entry to `additional_properties` in place; the `&mut self` form of `with_additional_property`.
+    pub fn set_additional_property(&mut self, key: impl Into<String>, value: String) -> &mut Self {
         self.additional_properties.insert(key.into(), value);
         self
     }

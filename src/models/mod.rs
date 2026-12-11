@@ -15,8 +15,10 @@
 //!
 //! Every model struct is `#[non_exhaustive]`, so a field the API adds is not a
 //! breaking change. Build one with `new`, which takes the required fields, and
-//! a `with_*` setter per optional field. A struct literal does not compile
-//! outside this crate:
+//! a `with_*` setter per optional field. Each `with_*` has a `set_*` twin taking
+//! `&mut self`, for a model with many fields built on a `let mut` binding, where
+//! a long by-value chain can overflow the stack in a debug build. A struct
+//! literal does not compile outside this crate:
 //!
 //! ```
 //! let _ = scalar_galaxy::models::User::new();

@@ -216,7 +216,8 @@ impl std::error::Error for WebhookVerificationError {}
 /// problem document — preserved verbatim so callers can extract API-specific
 /// error fields, `raw` keeps the original body text for non-JSON error
 /// responses (e.g. an HTML 502 page) that `body` cannot hold, and `truncated`
-/// reports when the body was cut short at the client's response-size cap.
+/// reports when the body was cut short at the client's response-size cap or
+/// by its deadline.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct ApiError {
@@ -233,7 +234,7 @@ pub struct ApiError {
     /// plain-text or HTML error page is not silently discarded.
     pub raw: Option<String>,
     /// Whether the response body was cut short — at the client's configured
-    /// `max_response_size`, or by a mid-read failure. `body`/`raw` then hold
+    /// `max_response_size`, by the deadline, or by a mid-read failure. `body`/`raw` then hold
     /// only the leading bytes; the status, headers, and request id are always
     /// complete (an oversized error page must not mask the status).
     pub truncated: bool,
@@ -411,7 +412,9 @@ impl std::fmt::Debug for BodySummary {
 }
 
 /// Debug adapter over a response header map that renders sensitive values as
-/// `"<redacted>"` (see [`is_sensitive_header`]); everything else is verbatim.
+/// `"<redacted>"` (see [`is_sensitive_header`]); every other text value goes
+/// through [`redact_printed`], so a `Location` or `Link` URL prints its
+/// credentials masked.
 pub(crate) struct RedactedHeaders<'a>(pub(crate) &'a http::HeaderMap);
 
 impl std::fmt::Debug for RedactedHeaders<'_> {
@@ -421,7 +424,11 @@ impl std::fmt::Debug for RedactedHeaders<'_> {
             if is_sensitive_header(name) {
                 map.entry(&name.as_str(), &"<redacted>");
             } else {
-                map.entry(&name.as_str(), &value);
+                // Read lossily: a value with non-ASCII bytes can still quote a URL.
+                map.entry(
+                    &name.as_str(),
+                    &redact_printed(&String::from_utf8_lossy(value.as_bytes())),
+                );
             }
         }
         map.finish()
@@ -452,52 +459,183 @@ fn is_sensitive_header(name: &http::header::HeaderName) -> bool {
         || name.contains("cookie")
 }
 
-/// Truncates a URL's query string to `?…` and drops any `user:password@`
-/// userinfo, for safe embedding in error and `Debug` output.
+/// The mask a printed credential becomes, in a userinfo and a query value alike.
+const PRINTED_URL_MASK: &str = "***";
+
+/// Query and fragment keys whose values are masked in printed text: this SDK's
+/// own query-borne API keys, then the common credential names. Matched ignoring
+/// ASCII case.
+const PRINTED_URL_QUERY_KEYS: &[&str] = &[
+    "api_key",
+    "access_token",
+    "api-key",
+    "apikey",
+    "auth",
+    "auth_token",
+    "client_assertion",
+    "client_secret",
+    "id_token",
+    "key",
+    "password",
+    "private_token",
+    "refresh_token",
+    "secret",
+    "sig",
+    "signature",
+    "token",
+    "x-amz-credential",
+    "x-amz-security-token",
+    "x-amz-signature",
+    "x-api-key",
+    "x-goog-credential",
+    "x-goog-signature",
+];
+
+/// Masks the credentials in text the SDK prints: a log line, a `Debug`
+/// rendering, an error message.
 ///
-/// API keys and signed tokens commonly ride in query parameters, a base URL
-/// can carry basic-auth credentials in its authority, and error
-/// `Display`/`Debug` text routinely ends up in logs and bug reports. Any URL
-/// interpolated into an error message in this crate must pass through this
-/// helper first (reqwest's `Error::without_url` exists for the same reason).
-/// The host and path are kept because they are what make the error
-/// diagnosable.
+/// Two passes over the whole text, userinfo first, then the query. Every `//`
+/// (or its JSON-escaped `\/\/`) starts a run that ends at whitespace, `"`,
+/// `<`, `>`, a backtick, `?` or `#`, and everything up to the run's last `@`
+/// becomes `***`; `file:///` starts none, so a stack frame keeps its path. Then
+/// after each `?`, `&`, `#` or `\u0026`, a credential key followed by `=` has
+/// its value masked; the query is otherwise printed as it is. An `@` in a path
+/// masks the host with it, since it cannot be told from a password holding a
+/// `/`: printing too little is the safe failure.
 ///
-/// Crate-private: the redaction rules are an internal policy, not an API a
-/// caller should build on, and a public helper would freeze them.
-pub(crate) fn redact_url(url: &str) -> String {
-    let url = strip_userinfo(url);
-    match url.split_once('?') {
-        Some((base, _)) => format!("{base}?…"),
-        None => url,
+/// Both passes are byte scans, linear in the text however hostile it is (a
+/// server's error body is printed too), and split only at ASCII bytes, so any
+/// UTF-8 text survives. Never apply this to a URL handed back to the caller:
+/// only to what is printed.
+///
+/// Crate-private: the rule is an internal policy, not an API a caller should
+/// build on, and a public helper would freeze it.
+pub(crate) fn redact_printed(text: &str) -> String {
+    redact_printed_query(&redact_printed_userinfo(text))
+}
+
+/// Whether `byte` is ASCII whitespace as the printed-URL rule counts it: no
+/// no-break space or Unicode line separator.
+fn is_printed_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+/// The length of the userinfo run start at `index` (`//`, or `\/\/` as a JSON
+/// encoder that escapes slashes writes it), or 0 when none starts there.
+fn run_start_len(bytes: &[u8], index: usize) -> usize {
+    if bytes[index..].starts_with(b"//") {
+        2
+    } else if bytes[index..].starts_with(b"\\/\\/") {
+        4
+    } else {
+        0
     }
 }
 
-/// Removes the userinfo (`user:password@`) from a URL's authority, if any.
-///
-/// String-based rather than through `url::Url` so a malformed URL is still
-/// redacted rather than echoed back verbatim from a parse error. The authority
-/// is taken to end only at the first `/`: a raw password may contain `?` or
-/// `#`, and stopping there would hide the `@` and print the password. A query
-/// holding an `@` with no path before it is over-redacted instead, which loses
-/// the host but never a secret.
-fn strip_userinfo(url: &str) -> String {
-    let Some(scheme_end) = url.find("://") else {
-        return url.to_owned();
-    };
-    let authority_start = scheme_end + 3;
-    let rest = &url[authority_start..];
-    let authority_end = rest.find('/').unwrap_or(rest.len());
-    // The last `@` ends the userinfo: a password may itself contain `@`.
-    match rest[..authority_end].rfind('@') {
-        Some(at) => format!("{}{}", &url[..authority_start], &rest[at + 1..]),
-        None => url.to_owned(),
+/// The userinfo pass of [`redact_printed`].
+fn redact_printed_userinfo(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        let slashes = run_start_len(bytes, index);
+        if slashes == 0 {
+            index += 1;
+            continue;
+        }
+        let start = index + slashes;
+        // `file:///` has an empty authority, so its `//` starts no run and the
+        // scan resumes at the third slash. Any other scheme's extra slash is a
+        // typo a URL parser may skip, with the credential still after it.
+        let file_exempt = index >= 5
+            && bytes[index - 5..index].eq_ignore_ascii_case(b"file:")
+            && (bytes[start..].starts_with(b"/") || bytes[start..].starts_with(b"\\/"));
+        if file_exempt {
+            index = start;
+            continue;
+        }
+        let mut end = start;
+        while end < bytes.len()
+            && !is_printed_space(bytes[end])
+            && !matches!(bytes[end], b'"' | b'<' | b'>' | b'`' | b'?' | b'#')
+        {
+            end += 1;
+        }
+        // Searched within the run only, so each byte is looked at a bounded
+        // number of times however many runs the text holds.
+        if let Some(at) = bytes[start..end].iter().rposition(|&byte| byte == b'@') {
+            out.push_str(&text[copied..start]);
+            out.push_str(PRINTED_URL_MASK);
+            copied = start + at;
+        }
+        index = end;
     }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// Whether the JSON escape `spelling` (`\u0026` and the like) starts at
+/// `index`: the `\u` as written, its hex digits in either case.
+fn json_escape_at(bytes: &[u8], index: usize, spelling: &[u8]) -> bool {
+    bytes.len() >= index + spelling.len()
+        && bytes[index..].starts_with(b"\\u")
+        && bytes[index + 2..index + spelling.len()].eq_ignore_ascii_case(&spelling[2..])
+}
+
+/// The JSON escapes of `&`, `<` and `>`, each of which ends a credential value.
+const JSON_VALUE_ENDS: [&[u8]; 3] = [b"\\u0026", b"\\u003c", b"\\u003e"];
+
+/// The query pass of [`redact_printed`]: it scans the whole text, so a
+/// credential field in a printed form body is masked as well.
+fn redact_printed_query(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        // `\u0026` is how an encoder that escapes HTML-significant characters
+        // writes every `&` in a JSON body.
+        if json_escape_at(bytes, index, b"\\u0026") {
+            index += 6;
+        } else if matches!(bytes[index], b'?' | b'&' | b'#') {
+            index += 1;
+        } else {
+            index += 1;
+            continue;
+        }
+        let key = PRINTED_URL_QUERY_KEYS.iter().find(|key| {
+            let key = key.as_bytes();
+            bytes.len() > index + key.len()
+                && bytes[index..index + key.len()].eq_ignore_ascii_case(key)
+                && bytes[index + key.len()] == b'='
+        });
+        let Some(key) = key else {
+            continue;
+        };
+        let value = index + key.len() + 1;
+        let mut end = value;
+        while end < bytes.len()
+            && !is_printed_space(bytes[end])
+            && !matches!(bytes[end], b'&' | b'#' | b'"' | b'<' | b'>' | b'`')
+            && !JSON_VALUE_ENDS
+                .iter()
+                .any(|spelling| json_escape_at(bytes, end, spelling))
+        {
+            end += 1;
+        }
+        out.push_str(&text[copied..value]);
+        out.push_str(PRINTED_URL_MASK);
+        copied = end;
+        index = end;
+    }
+    out.push_str(&text[copied..]);
+    out
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ApiError, ApiErrorKind, Error, redact_url};
+    use super::{ApiError, ApiErrorKind, Error, redact_printed};
     use crate::transport::{TransportError, TransportErrorKind};
     use std::error::Error as _;
 
@@ -632,43 +770,61 @@ mod tests {
     }
 
     #[test]
-    fn redact_url_truncates_query_strings() {
+    fn redact_printed_masks_the_userinfo_and_keeps_the_at() {
+        // A base URL can carry basic-auth credentials; `Debug` of the client prints it.
         assert_eq!(
-            redact_url("https://api.example.com/v1/items?api_key=secret&page=2"),
-            "https://api.example.com/v1/items?…"
+            redact_printed("https://user:p@ss@api.example.com/v1"),
+            "https://***@api.example.com/v1"
         );
-    }
-
-    #[test]
-    fn redact_url_leaves_query_free_urls_untouched() {
+        // A `/` or a `://` in the password does not end the run.
         assert_eq!(
-            redact_url("https://api.example.com/v1/items"),
+            redact_printed("https://user:p://w@api.example.com"),
+            "https://***@api.example.com"
+        );
+        assert_eq!(
+            redact_printed("https://api.example.com/v1/items"),
             "https://api.example.com/v1/items"
         );
     }
 
     #[test]
-    fn redact_url_drops_userinfo() {
-        // A base URL can carry basic-auth credentials; `Debug` of the client prints it.
+    fn redact_printed_keeps_the_query_and_masks_credential_values() {
         assert_eq!(
-            redact_url("https://user:p%40ss@word@api.example.com/v1?k=1"),
-            "https://api.example.com/v1?…"
+            redact_printed("https://api.example.com/v1/items?TOKEN=secret&page=2#access_token=t"),
+            "https://api.example.com/v1/items?TOKEN=***&page=2#access_token=***"
         );
-        assert_eq!(redact_url("https://user@api.example.com"), "https://api.example.com");
-        // A raw `#` or `?` in the password does not end the userinfo early.
+    }
+
+    #[test]
+    fn redact_printed_masks_every_url_in_the_text() {
         assert_eq!(
-            redact_url("https://svc:pa#ss@api.example.com/v1"),
-            "https://api.example.com/v1"
+            redact_printed("from https://u:p@a.example.com to //v:q@b.example.com/x"),
+            "from https://***@a.example.com to //***@b.example.com/x"
         );
+        // A stack frame's `file:///` has no authority to mask.
         assert_eq!(
-            redact_url("https://svc:pa?ss@api.example.com"),
-            "https://api.example.com"
+            redact_printed("at file:///app/@scope/pkg/index.js"),
+            "at file:///app/@scope/pkg/index.js"
         );
-        // An `@` past the authority is path or query text, not userinfo.
-        assert_eq!(
-            redact_url("https://api.example.com/users/@me"),
-            "https://api.example.com/users/@me"
-        );
+    }
+
+    #[test]
+    fn redact_printed_stays_linear_on_hostile_input() {
+        // A backtracking reading rescans the tail from every `//`; this one does not.
+        // And a reverse search for `@` not bounded by its run rescans the early
+        // `@` from every one of many short runs.
+        for hostile in [
+            format!("https://h{}", "//a".repeat(50_000)),
+            format!("@{}", " //a".repeat(250_000)),
+        ] {
+            let started = std::time::Instant::now();
+            assert_eq!(redact_printed(&hostile), hostile);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "took {:?}",
+                started.elapsed()
+            );
+        }
     }
 
     #[test]
@@ -700,6 +856,32 @@ mod tests {
         assert!(rendered.contains("<redacted>"), "redaction marker missing: {rendered}");
         // Non-sensitive values stay verbatim so debug output remains useful.
         assert!(rendered.contains("application/json"), "benign header lost: {rendered}");
+    }
+
+    #[test]
+    fn debug_masks_credentials_in_location_and_link_headers() {
+        // A redirect target or a pagination link can carry a signed token or a
+        // userinfo; the header is printed, the credential is not.
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::LOCATION,
+            "https://u:p@cdn.example.com/f?sig=abc&v=1"
+                .parse()
+                .expect("valid header value"),
+        );
+        headers.insert(
+            http::header::LINK,
+            "<https://api.example.com/v1?page=2&token=abc>; rel=\"next\""
+                .parse()
+                .expect("valid header value"),
+        );
+        let rendered = format!("{:?}", ApiError::from_parts(302, headers, None, b"", false));
+        assert!(
+            rendered.contains("https://***@cdn.example.com/f?sig=***&v=1"),
+            "Location: {rendered}"
+        );
+        assert!(rendered.contains("?page=2&token=***>"), "Link: {rendered}");
+        assert!(!rendered.contains("abc"), "a credential leaked: {rendered}");
     }
 
     #[test]

@@ -36,8 +36,20 @@ impl User {
         self
     }
 
+    /// Sets `id` in place; the `&mut self` form of `with_id`.
+    pub fn set_id(&mut self, value: i64) -> &mut Self {
+        self.id = Some(value);
+        self
+    }
+
     /// Sets `name`, which `new` leaves unset.
     pub fn with_name(mut self, value: impl Into<String>) -> Self {
+        self.name = Some(value.into());
+        self
+    }
+
+    /// Sets `name` in place; the `&mut self` form of `with_name`.
+    pub fn set_name(&mut self, value: impl Into<String>) -> &mut Self {
         self.name = Some(value.into());
         self
     }
@@ -71,6 +83,12 @@ impl UserParam {
 
     /// Sets `name`, which `new` leaves unset.
     pub fn with_name(mut self, value: impl Into<String>) -> Self {
+        self.name = Some(value.into());
+        self
+    }
+
+    /// Sets `name` in place; the `&mut self` form of `with_name`.
+    pub fn set_name(&mut self, value: impl Into<String>) -> &mut Self {
         self.name = Some(value.into());
         self
     }
@@ -176,6 +194,12 @@ impl Token {
         self.token = Some(value.into());
         self
     }
+
+    /// Sets `token` in place; the `&mut self` form of `with_token`.
+    pub fn set_token(&mut self, value: impl Into<String>) -> &mut Self {
+        self.token = Some(value.into());
+        self
+    }
 }
 
 /// Marked `#[non_exhaustive]` so the API can add fields without a breaking release: build it with
@@ -208,6 +232,12 @@ impl AuthenticationCreateUserBody {
 
     /// Sets `name`, which `new` leaves unset.
     pub fn with_name(mut self, value: impl Into<String>) -> Self {
+        self.name = Some(value.into());
+        self
+    }
+
+    /// Sets `name` in place; the `&mut self` form of `with_name`.
+    pub fn set_name(&mut self, value: impl Into<String>) -> &mut Self {
         self.name = Some(value.into());
         self
     }

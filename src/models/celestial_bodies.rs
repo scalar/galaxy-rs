@@ -119,10 +119,24 @@ impl Satellite {
         self
     }
 
+    /// Sets `id` in place; the `&mut self` form of `with_id`.
+    pub fn set_id(&mut self, value: i64) -> &mut Self {
+        self.id = Some(value);
+        self
+    }
+
     /// Sets `description`, which `new` leaves unset.
     ///
     /// To send an explicit `null` instead, assign `description = Some(None)` on the built value.
     pub fn with_description(mut self, value: impl Into<String>) -> Self {
+        self.description = Some(Some(value.into()));
+        self
+    }
+
+    /// Sets `description` in place; the `&mut self` form of `with_description`.
+    ///
+    /// To send an explicit `null` instead, assign `description = Some(None)` on the built value.
+    pub fn set_description(&mut self, value: impl Into<String>) -> &mut Self {
         self.description = Some(Some(value.into()));
         self
     }
@@ -133,8 +147,20 @@ impl Satellite {
         self
     }
 
+    /// Sets `diameter` in place; the `&mut self` form of `with_diameter`.
+    pub fn set_diameter(&mut self, value: f64) -> &mut Self {
+        self.diameter = Some(value);
+        self
+    }
+
     /// Sets `orbit`, which `new` leaves unset.
     pub fn with_orbit(mut self, value: SatelliteOrbit) -> Self {
+        self.orbit = Some(value);
+        self
+    }
+
+    /// Sets `orbit` in place; the `&mut self` form of `with_orbit`.
+    pub fn set_orbit(&mut self, value: SatelliteOrbit) -> &mut Self {
         self.orbit = Some(value);
         self
     }
@@ -193,14 +219,34 @@ impl SatelliteParam {
         self
     }
 
+    /// Sets `description` in place; the `&mut self` form of `with_description`.
+    ///
+    /// To send an explicit `null` instead, assign `description = Some(None)` on the built value.
+    pub fn set_description(&mut self, value: impl Into<String>) -> &mut Self {
+        self.description = Some(Some(value.into()));
+        self
+    }
+
     /// Sets `diameter`, which `new` leaves unset.
     pub fn with_diameter(mut self, value: f64) -> Self {
         self.diameter = Some(value);
         self
     }
 
+    /// Sets `diameter` in place; the `&mut self` form of `with_diameter`.
+    pub fn set_diameter(&mut self, value: f64) -> &mut Self {
+        self.diameter = Some(value);
+        self
+    }
+
     /// Sets `orbit`, which `new` leaves unset.
     pub fn with_orbit(mut self, value: SatelliteParamOrbit) -> Self {
+        self.orbit = Some(value);
+        self
+    }
+
+    /// Sets `orbit` in place; the `&mut self` form of `with_orbit`.
+    pub fn set_orbit(&mut self, value: SatelliteParamOrbit) -> &mut Self {
         self.orbit = Some(value);
         self
     }
@@ -253,14 +299,32 @@ impl SatelliteOrbit {
         self
     }
 
+    /// Sets `planet` in place; the `&mut self` form of `with_planet`.
+    pub fn set_planet(&mut self, value: Planet) -> &mut Self {
+        self.planet = Some(value);
+        self
+    }
+
     /// Sets `orbital_period`, which `new` leaves unset.
     pub fn with_orbital_period(mut self, value: f64) -> Self {
         self.orbital_period = Some(value);
         self
     }
 
+    /// Sets `orbital_period` in place; the `&mut self` form of `with_orbital_period`.
+    pub fn set_orbital_period(&mut self, value: f64) -> &mut Self {
+        self.orbital_period = Some(value);
+        self
+    }
+
     /// Sets `distance`, which `new` leaves unset.
     pub fn with_distance(mut self, value: f64) -> Self {
+        self.distance = Some(value);
+        self
+    }
+
+    /// Sets `distance` in place; the `&mut self` form of `with_distance`.
+    pub fn set_distance(&mut self, value: f64) -> &mut Self {
         self.distance = Some(value);
         self
     }
@@ -316,14 +380,32 @@ impl SatelliteParamOrbit {
         self
     }
 
+    /// Sets `planet` in place; the `&mut self` form of `with_planet`.
+    pub fn set_planet(&mut self, value: PlanetParam) -> &mut Self {
+        self.planet = Some(value);
+        self
+    }
+
     /// Sets `orbital_period`, which `new` leaves unset.
     pub fn with_orbital_period(mut self, value: f64) -> Self {
         self.orbital_period = Some(value);
         self
     }
 
+    /// Sets `orbital_period` in place; the `&mut self` form of `with_orbital_period`.
+    pub fn set_orbital_period(&mut self, value: f64) -> &mut Self {
+        self.orbital_period = Some(value);
+        self
+    }
+
     /// Sets `distance`, which `new` leaves unset.
     pub fn with_distance(mut self, value: f64) -> Self {
+        self.distance = Some(value);
+        self
+    }
+
+    /// Sets `distance` in place; the `&mut self` form of `with_distance`.
+    pub fn set_distance(&mut self, value: f64) -> &mut Self {
         self.distance = Some(value);
         self
     }

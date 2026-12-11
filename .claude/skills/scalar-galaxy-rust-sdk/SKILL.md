@@ -104,5 +104,5 @@ fn report<T>(result: Result<T, Error>) {
 
 ## Reference files
 
-- [README.md](../../../README.md) — full feature tour: authentication, error handling, raw responses, bringing your own HTTP client, testing with MockTransport, tracing, Cargo features, minimum supported Rust version.
+- [README.md](../../../README.md) — full feature tour: client options, request options, retries and timeouts, webhooks, raw responses, logging.
 - [api.md](../../../api.md) — complete catalogue of every operation with request and response types.
